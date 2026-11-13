@@ -35,8 +35,8 @@ function r2Store(objects = {}) {
       calls.deleted.push(key);
       delete objects[key];
     },
-    async list({ prefix, cursor, limit }) {
-      const keys = Object.keys(objects).filter(key => key.startsWith(prefix)).sort();
+    async list({ prefix, cursor, limit, startAfter }) {
+      const keys = Object.keys(objects).filter(key => key.startsWith(prefix) && (!startAfter || key > startAfter)).sort();
       const start = cursor ? Number(cursor) : 0;
       const page = keys.slice(start, start + limit);
       const next = start + page.length;
@@ -60,11 +60,16 @@ function sweepEnv(objects, settings = {}) {
     batches,
     env: {
       NODE_APP_URL: 'https://bridge.example/api/webhook/email',
+      WEBHOOK_SECRET: 's',
       MAIL_STORE: r2Store(objects),
       MAIL_QUEUE: { sendBatch: async messages => batches.push(messages) },
       ...settings,
     },
   };
+}
+
+function healthyBackend() {
+  return new Response('OK', { headers: { 'X-Mailbridge-Delivery-Receipts': 'active' } });
 }
 
 test('sweep re-queues stored mail older than the minimum age once the backend is healthy', async t => {
@@ -76,13 +81,23 @@ test('sweep re-queues stored mail older than the minimum age once the backend is
     'failed/2026-11-09/rejected.bin': storedObject(2 * HOUR),
   });
   const probed = [];
-  t.mock.method(globalThis, 'fetch', async url => { probed.push(String(url)); return new Response('OK'); });
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    probed.push([String(url), options.redirect, new Headers(options.headers).get('X-Webhook-Secret')]);
+    return healthyBackend();
+  });
   assert.deepEqual(await sweepStoredMessages(env), { requeued: 2 });
-  assert.deepEqual(probed, ['https://bridge.example/health']);
+  assert.deepEqual(probed, [['https://bridge.example/health', 'manual', 's']]);
   assert.deepEqual(batches.flat().map(m => m.body), [
-    { objectKey: 'inbound/2026-11-09/old-1.bin', encryptionVersion: 'v1' },
-    { objectKey: 'inbound/2026-11-09/old-2.bin', encryptionVersion: 'v1' },
+    { objectKey: 'inbound/2026-11-09/old-1.bin', encryptionVersion: 'v1', requireDeliveryReceipt: true },
+    { objectKey: 'inbound/2026-11-09/old-2.bin', encryptionVersion: 'v1', requireDeliveryReceipt: true },
   ]);
+});
+
+test('a successful health check without delivery receipts cannot start a sweep', async t => {
+  const { env, batches } = sweepEnv({ 'inbound/2026-11-09/old.bin': storedObject(2 * HOUR) });
+  t.mock.method(globalThis, 'fetch', async () => new Response('OK'));
+  assert.deepEqual(await sweepStoredMessages(env), { requeued: 0 });
+  assert.deepEqual(batches, []);
 });
 
 test('sweep spends no queue operations while the backend is down', async t => {
@@ -99,14 +114,25 @@ test('sweep pages through R2, sends at most 100 per batch, and stops at the per-
   const objects = {};
   for (let i = 0; i < 1300; i++) objects[`inbound/2026-11-09/m-${String(i).padStart(4, '0')}.bin`] = storedObject(2 * HOUR);
   const { env, batches } = sweepEnv(objects, { MAILBRIDGE_SWEEP_MAX_MESSAGES: '1050' });
-  t.mock.method(globalThis, 'fetch', async () => new Response('OK'));
+  t.mock.method(globalThis, 'fetch', async () => healthyBackend());
   assert.deepEqual(await sweepStoredMessages(env), { requeued: 1050 });
   assert.ok(batches.every(batch => batch.length <= 100));
   assert.equal(batches.flat().length, 1050);
 });
 
+test('successive sweeps progress past stuck objects and wrap to re-try them', async t => {
+  const keys = ['a', 'b', 'c'].map(id => `inbound/2026-11-09/${id}.bin`);
+  const { env, batches } = sweepEnv(Object.fromEntries(keys.map(key => [key, storedObject(2 * HOUR)])),
+    { MAILBRIDGE_SWEEP_MAX_MESSAGES: '2' });
+  t.mock.method(globalThis, 'fetch', async () => healthyBackend());
+  for (let run = 0; run < 3; run++) await sweepStoredMessages(env);
+  assert.deepEqual(batches.map(batch => batch.map(({ body }) => body.objectKey)), [
+    [keys[0], keys[1]], [keys[2]], [keys[0], keys[1]],
+  ]);
+});
+
 test('the cron handler only sweeps when MAILBRIDGE_SWEEP is on', async t => {
-  t.mock.method(globalThis, 'fetch', async () => new Response('OK'));
+  t.mock.method(globalThis, 'fetch', async () => healthyBackend());
   for (const [setting, expected] of [[undefined, 0], ['false', 0], ['true', 1]]) {
     const { env, batches } = sweepEnv({ 'inbound/2026-11-09/old.bin': storedObject(2 * HOUR) },
       setting === undefined ? {} : { MAILBRIDGE_SWEEP: setting });
@@ -121,6 +147,38 @@ function queueMessage(objectKey) {
   const state = { acked: 0, retried: 0 };
   return { state, msg: { body: { objectKey, encryptionVersion: 'v1' }, attempts: 1, ack: () => { state.acked++; }, retry: () => { state.retried++; } } };
 }
+
+test('swept messages require a receipt at handoff and retry when it is unavailable', async t => {
+  const key = 'inbound/2026-11-09/old.bin';
+  const { env } = sweepEnv({ [key]: storedObject(0) });
+  const { state, msg } = queueMessage(key);
+  msg.body.requireDeliveryReceipt = true;
+  const handoffs = [];
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    handoffs.push([String(url), options.redirect]);
+    return new Response('Delivery receipts unavailable', { status: 503 });
+  });
+  await worker.queue({ messages: [msg] }, env);
+  assert.deepEqual(handoffs, [['https://bridge.example/api/webhook/email/recovery', 'manual']]);
+  assert.deepEqual(state, { acked: 0, retried: 1 });
+  assert.ok(env.MAIL_STORE.objects[key]);
+});
+
+test('swept messages require a receipt-backed response before changing R2', async t => {
+  const key = 'inbound/2026-11-09/old.bin';
+  for (const [status, hasReceipt, shouldRetry] of [[200, false, true], [404, false, true], [422, false, true], [200, true, false]]) {
+    const { env } = sweepEnv({ [key]: storedObject(0) });
+    const { state, msg } = queueMessage(key);
+    msg.body.requireDeliveryReceipt = true;
+    t.mock.method(globalThis, 'fetch', async () => new Response(null, {
+      status, headers: hasReceipt ? { 'X-Mailbridge-Delivery-Receipts': 'active' } : {},
+    }));
+    await worker.queue({ messages: [msg] }, env);
+    assert.equal(Boolean(env.MAIL_STORE.objects[key]), shouldRetry);
+    assert.deepEqual(state, { acked: shouldRetry ? 0 : 1, retried: shouldRetry ? 1 : 0 });
+    t.mock.restoreAll();
+  }
+});
 
 test('permanently rejected mail is kept under failed/ instead of deleted when MAILBRIDGE_KEEP_FAILED is on', async t => {
   for (const settings of [{ MAILBRIDGE_BEHAVIOR_PROFILE: 'modern' }, { MAILBRIDGE_KEEP_FAILED: 'true' }]) {

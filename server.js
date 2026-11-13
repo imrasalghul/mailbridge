@@ -169,9 +169,15 @@ async function start() {
   await fs.promises.mkdir(path.dirname(secretsDbPath), { recursive: true, mode: 0o700 });
 
   const app = express();
+  const webhookSecret = process.env.WEBHOOK_SECRET;
+  const receiptStore = compatibility.receipts ? createDeliveryReceiptStore({ dbPath: path.join(dataDir, 'delivery-receipts.db') }) : null;
   app.use(express.json({ limit: '50mb' }));
   app.get('/health', (req, res) => {
     const ready = !compatibility.pluginStrict || pluginReadiness();
+    res.set('Cache-Control', 'no-store');
+    if (ready && receiptStore && webhookSecret && req.headers['x-webhook-secret'] === webhookSecret) {
+      res.set('X-Mailbridge-Delivery-Receipts', 'active');
+    }
     res.type('text/plain').status(ready ? 200 : 503).send(ready ? 'OK' : 'Required plugin unavailable');
   });
   app.get('/api/plugins/status', (req, res) => {
@@ -193,7 +199,6 @@ async function start() {
     log: logVerbose
   });
   await auditStore.init();
-  const receiptStore = compatibility.receipts ? createDeliveryReceiptStore({ dbPath: path.join(dataDir, 'delivery-receipts.db') }) : null;
   if (receiptStore) await receiptStore.init();
   const secretsDb = new sqlite3.Database(secretsDbPath);
 
@@ -544,9 +549,9 @@ async function start() {
       return { statusCode: 503, body: 'Mail processing temporarily unavailable' };
     }
   };
-  app.post('/api/webhook/email', createWebhookHandler({
-    webhookSecret: process.env.WEBHOOK_SECRET, receiptStore, processWebhook, receiptsEnabled: compatibility.receipts
-  }));
+  const webhookOptions = { webhookSecret, receiptStore, processWebhook, receiptsEnabled: compatibility.receipts };
+  app.post('/api/webhook/email', createWebhookHandler(webhookOptions));
+  app.post('/api/webhook/email/recovery', createWebhookHandler({ ...webhookOptions, requireDeliveryReceipt: true }));
 
   app.use((error, req, res, next) => {
     if (res.headersSent) return next(error);

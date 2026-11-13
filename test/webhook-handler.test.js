@@ -10,14 +10,16 @@ async function harness(t, processWebhook, options = { receiptsEnabled: true }) {
   if (receiptStore) await receiptStore.init();
   const app = express();
   app.use(express.json());
-  app.post('/email', createWebhookHandler({ webhookSecret: 'test-secret', receiptStore, processWebhook, ...options }));
+  const handlerOptions = { webhookSecret: 'test-secret', receiptStore, processWebhook, ...options };
+  app.post('/email', createWebhookHandler(handlerOptions));
+  app.post('/email/recovery', createWebhookHandler({ ...handlerOptions, requireDeliveryReceipt: true }));
   const server = app.listen(0, '127.0.0.1');
   await once(server, 'listening');
   t.after(async () => {
     await new Promise(resolve => server.close(resolve));
     if (receiptStore) await new Promise((resolve, reject) => receiptStore.db.close(error => error ? reject(error) : resolve()));
   });
-  return (body, secret = 'test-secret', id = 'object-1') => fetch(`http://127.0.0.1:${server.address().port}/email`, {
+  return (body, secret = 'test-secret', id = 'object-1', path = '/email') => fetch(`http://127.0.0.1:${server.address().port}${path}`, {
     method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Webhook-Secret': secret, ...(id ? { 'X-Mailbridge-Delivery-Id': id } : {}) },
     body: JSON.stringify(body)
   });
@@ -81,6 +83,16 @@ test('legacy webhook requests ignore delivery identities without a receipt store
   assert.equal((await post(payload, 'test-secret', 'same-object')).status, 200);
   assert.equal((await post({ ...payload, raw: 'Another message' }, 'test-secret', 'same-object')).status, 200);
   assert.equal(calls, 4);
+});
+
+test('a swept webhook request cannot deliver after receipts have been disabled', async t => {
+  let calls = 0;
+  const post = await harness(t, async () => { calls++; return { statusCode: 200, body: 'OK' }; }, { receiptsEnabled: false });
+  assert.equal((await post(payload, 'wrong', 'sweep', '/email/recovery')).status, 403);
+  assert.equal((await post(payload, 'test-secret', 'sweep', '/email/recovery')).status, 503);
+  assert.equal(calls, 0);
+  assert.equal((await post(payload)).status, 200);
+  assert.equal(calls, 1);
 });
 
 test('webhook defaults to independent deliveries when compatibility settings are absent', async t => {

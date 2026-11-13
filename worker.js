@@ -1,7 +1,9 @@
 let cachedPublicKeyPromise = null;
 const DEFAULT_BRIDGE_WEBHOOK_PATH = "/api/webhook/email";
+const DELIVERY_RECEIPTS_HEADER = "X-Mailbridge-Delivery-Receipts";
 const INBOUND_PREFIX = "inbound/";
 const FAILED_PREFIX = "failed/";
+const SWEEP_CHECKPOINT_KEY = "recovery/sweep-position";
 const STORED_OBJECT_KEY = /^(inbound|failed)\/\d{4}-\d{2}-\d{2}\/[a-zA-Z0-9-]+\.bin$/;
 const PERMANENT_BRIDGE_STATUSES = [400, 406, 413, 422];
 const DEFAULT_SWEEP_MIN_AGE_MINUTES = 60;
@@ -91,7 +93,7 @@ export default {
   async queue(batch, env, ctx) {
     for (const msg of batch.messages) {
       const payload = msg.body || {};
-      const { objectKey, encryptionVersion } = payload;
+      const { objectKey, encryptionVersion, requireDeliveryReceipt } = payload;
 
       try {
         console.log("queue() processing", {
@@ -113,7 +115,7 @@ export default {
           payload,
         });
 
-        const bridgeUrl = buildBridgeEndpointUrl(env.NODE_APP_URL);
+        const bridgeUrl = buildBridgeEndpointUrl(env.NODE_APP_URL, { requireDeliveryReceipt });
         const transportOptions = buildBridgeTransportOptions(env);
         const response = await fetch(bridgeUrl, {
           method: "POST",
@@ -124,7 +126,14 @@ export default {
           },
           body: JSON.stringify(requestBody),
           ...transportOptions,
+          ...(requireDeliveryReceipt ? { redirect: "manual" } : {}),
         });
+
+        if (requireDeliveryReceipt && response.headers.get(DELIVERY_RECEIPTS_HEADER) !== "active") {
+          console.error("recovery response missing receipt confirmation", { objectKey, status: response.status });
+          msg.retry({ delaySeconds: getRetryDelaySeconds(msg.attempts) });
+          continue;
+        }
 
         if (response.ok) {
           await env.MAIL_STORE.delete(objectKey);
@@ -257,7 +266,7 @@ function jsonResponse(body, status = 200) {
   });
 }
 
-function buildBridgeEndpointUrl(value) {
+function buildBridgeEndpointUrl(value, { requireDeliveryReceipt = false } = {}) {
   if (!value) {
     throw new Error("NODE_APP_URL is not configured");
   }
@@ -266,6 +275,7 @@ function buildBridgeEndpointUrl(value) {
   if (!url.pathname || url.pathname === "/") {
     url.pathname = DEFAULT_BRIDGE_WEBHOOK_PATH;
   }
+  if (requireDeliveryReceipt) url.pathname = `${url.pathname.replace(/\/$/, "")}/recovery`;
 
   return url.toString();
 }
@@ -403,41 +413,49 @@ function toFailedKey(objectKey) {
 }
 
 async function sweepStoredMessages(env) {
-  if (!(await backendIsHealthy(env))) {
-    console.log("sweep skipped: backend not healthy");
+  if (!(await backendSupportsRecovery(env))) {
+    console.log("sweep skipped: backend or delivery receipts unavailable");
     return { requeued: 0 };
   }
   const minAgeMinutes = numberSetting(env, "MAILBRIDGE_SWEEP_MIN_AGE_MINUTES", DEFAULT_SWEEP_MIN_AGE_MINUTES);
   const maxMessages = numberSetting(env, "MAILBRIDGE_SWEEP_MAX_MESSAGES", DEFAULT_SWEEP_MAX_MESSAGES);
   const cutoff = Date.now() - minAgeMinutes * 60_000;
-  let cursor;
+  const checkpoint = await env.MAIL_STORE.get(SWEEP_CHECKPOINT_KEY);
+  let startAfter = checkpoint ? await checkpoint.text() : undefined;
+  let remaining = maxMessages;
+  let hasMore;
   let requeued = 0;
   do {
-    const page = await env.MAIL_STORE.list({ prefix: INBOUND_PREFIX, cursor, limit: 1000, include: ["customMetadata"] });
-    const due = page.objects
-      .filter((o) => o.uploaded.getTime() < cutoff && o.customMetadata?.encryptionVersion === "v1")
-      .slice(0, maxMessages - requeued);
+    const page = await env.MAIL_STORE.list({
+      prefix: INBOUND_PREFIX, startAfter, limit: Math.min(1000, remaining), include: ["customMetadata"],
+    });
+    const due = page.objects.filter((o) => o.uploaded.getTime() < cutoff && o.customMetadata?.encryptionVersion === "v1");
     for (let i = 0; i < due.length; i += QUEUE_SEND_BATCH_LIMIT) {
       await env.MAIL_QUEUE.sendBatch(due.slice(i, i + QUEUE_SEND_BATCH_LIMIT).map((o) => ({
-        body: { objectKey: o.key, encryptionVersion: "v1" },
+        body: { objectKey: o.key, encryptionVersion: "v1", requireDeliveryReceipt: true },
       })));
     }
     requeued += due.length;
-    cursor = page.truncated ? page.cursor : undefined;
-  } while (cursor && requeued < maxMessages);
+    remaining -= page.objects.length;
+    hasMore = page.truncated && page.objects.length > 0;
+    if (hasMore) startAfter = page.objects.at(-1).key;
+  } while (hasMore && remaining > 0);
+  // Resume after the last inspected key, even if it was never delivered or was since deleted.
+  if (hasMore) await env.MAIL_STORE.put(SWEEP_CHECKPOINT_KEY, startAfter);
+  else if (checkpoint) await env.MAIL_STORE.delete(SWEEP_CHECKPOINT_KEY);
   if (requeued) console.log("sweep re-queued stored messages", { requeued });
   return { requeued };
 }
 
-// No queue operations are spent while the backend is down; the next run tries again.
-async function backendIsHealthy(env) {
+async function backendSupportsRecovery(env) {
+  if (!env.WEBHOOK_SECRET) return false;
   try {
-    const { redirect } = buildBridgeTransportOptions(env);
     const response = await fetch(new URL("/health", buildBridgeEndpointUrl(env.NODE_APP_URL)), {
-      redirect,
+      redirect: "manual",
+      headers: { "X-Webhook-Secret": env.WEBHOOK_SECRET },
       signal: AbortSignal.timeout(10_000),
     });
-    return response.ok;
+    return response.ok && response.headers.get(DELIVERY_RECEIPTS_HEADER) === "active";
   } catch {
     return false;
   }

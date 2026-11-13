@@ -6,10 +6,9 @@
 
 - The Worker no longer passes `redirect: "error"` to `fetch` with redirects off (the modern default), which Cloudflare Workers reject: every queue delivery threw a `TypeError` and mail stayed in R2 (#23). It now uses `redirect: "manual"`: a redirect is never followed, so the webhook secret isn't sent elsewhere, and the delivery is retried.
 
-
 ### Delivery recovery
 
-- Re-send stored mail after outages longer than the queue's retries: with `MAILBRIDGE_SWEEP` and a cron trigger, the Worker re-queues `inbound/` objects older than `MAILBRIDGE_SWEEP_MIN_AGE_MINUTES` once `GET /health` answers on the backend host. Fresh modern setup adds the setting and a 30-minute trigger when delivery receipts are on.
+- Re-send stored mail after outages longer than the queue's retries. The Worker resumes its R2 scan across cron runs and only re-queues older `inbound/` objects once the backend confirms delivery receipts are active. Every swept handoff requires a receipt. Fresh modern setup adds the setting and a 30-minute trigger when delivery receipts are on.
 - Keep undeliverable mail instead of deleting it (`MAILBRIDGE_KEEP_FAILED`, modern default). The Worker moves rejected objects to `failed/` in R2 and the recovery endpoint accepts `failed/` keys. The local queue parks items at `QUEUE_MAX_ATTEMPTS` and retries them every `QUEUE_PARKED_RETRY_MINUTES`; permanent failures are parked without automatic retries. New `npm run queue` lists, retries and deletes queue items using metadata only, and reads a linked `.env` only where `npm run plugins` does (`MAILBRIDGE_STRICT_FILE_READS=false`). Replaying a `failed/` object forgets its earlier rejection receipt (never a completed delivery), so it is processed again.
 
 ### Message fidelity
