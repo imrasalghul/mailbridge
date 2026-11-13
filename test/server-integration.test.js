@@ -70,7 +70,19 @@ for (const profile of ['legacy', 'modern']) test(`running ${profile} backend pre
   assert.equal((await post({ encryptedPayload })).status, 200);
   assert.equal(messages.length, profile === 'modern' ? 1 : 2);
   assert.equal(fs.existsSync(path.join(root, 'data', 'delivery-receipts.db')), profile === 'modern');
-  assert.equal((await fetch(`http://127.0.0.1:${httpPort}/health`)).status, 200);
+  const healthUrl = `http://127.0.0.1:${httpPort}/health`;
+  const publicHealth = await fetch(healthUrl);
+  assert.equal(publicHealth.status, 200);
+  assert.equal(publicHealth.headers.get('X-Mailbridge-Delivery-Receipts'), null);
+  const authenticatedHealth = await fetch(healthUrl, { headers: { 'X-Webhook-Secret': 'synthetic-webhook' } });
+  assert.equal(authenticatedHealth.status, 200);
+  assert.equal(authenticatedHealth.headers.get('X-Mailbridge-Delivery-Receipts'), profile === 'modern' ? 'active' : null);
+  const recovered = await fetch(`${url}/recovery`, { method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'X-Webhook-Secret': 'synthetic-webhook', 'X-Mailbridge-Delivery-Id': 'fixture-1' },
+    body: JSON.stringify({ encryptedPayload }) });
+  assert.equal(recovered.status, profile === 'modern' ? 200 : 503);
+  assert.equal(recovered.headers.get('X-Mailbridge-Delivery-Receipts'), profile === 'modern' ? 'active' : null);
+  assert.equal(messages.length, profile === 'modern' ? 1 : 2);
   assert.equal((await fetch(`http://127.0.0.1:${httpPort}/api/plugins/status`)).status, 403);
   const statusResponse = await fetch(`http://127.0.0.1:${httpPort}/api/plugins/status`, { headers: { 'X-Webhook-Secret': 'synthetic-webhook' } });
   assert.equal(statusResponse.status, 200);

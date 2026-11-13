@@ -114,6 +114,20 @@ test('parked mail does not hold up newer mail', async t => {
   assert.deepEqual((await h.rows()).map(r => r.id), [stuck]);
 });
 
+test('a full active queue leaves room for a due parked item', async t => {
+  const h = await harness(t, { maxQueueAttempts: 1, deliver: temporary });
+  const parked = await h.store.addToQueue('a@example.com', 'parked@example.org', 'Subject: old\r\n\r\nbody');
+  await h.manager.processQueue();
+  await h.manager.processQueue();
+  h.advance(HOUR);
+  const active = await Promise.all(Array.from({ length: 50 }, () =>
+    h.store.addToQueue('a@example.com', 'active@example.org', 'Subject: new\r\n\r\nbody')));
+  await h.manager.processQueue();
+  assert.equal(h.attempts.length, 3);
+  assert.ok(active.includes(h.attempts[1]));
+  assert.equal(h.attempts[2], parked);
+});
+
 test('without MAILBRIDGE_KEEP_FAILED the earlier behavior is unchanged: dropped at the limit', async t => {
   const h = await harness(t, { keepFailed: false, deliver: temporary });
   await h.store.addToQueue('a@example.com', 'b@example.org', 'Subject: x\r\n\r\nbody');
