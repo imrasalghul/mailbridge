@@ -271,6 +271,18 @@ test('plugin output and input limits reject oversized byte streams', async (t) =
   await assert.rejects(runPluginProcess({ ...options, maxOutputBytes: 1000 }), { code: 'PLUGIN_OUTPUT_LIMIT' });
 });
 
+test('a provider can receive a message at the default SMTP size limit', async t => {
+  const options = fixture(t, `
+    let received = 0;
+    process.stdin.on('data', chunk => { received += chunk.length; });
+    process.stdin.on('end', () => process.stdout.write(JSON.stringify({ requestId: 'request-1', ok: true, result: { received } }) + '\\n'));
+  `, { strict: true, operation: 'deliver', timeoutMs: 15000 });
+  const rawInput = Buffer.alloc(50 * 1024 * 1024).toString('base64');
+  options.payload.payload = { from: 'sender@example.test', to: ['recipient@example.test'], rawInput };
+  const { result } = await runPluginProcess(options);
+  assert.ok(result.received > rawInput.length);
+});
+
 test('Docker timeout retries named-container removal after stopping its client', async (t) => {
   // Mock only the absent external Docker CLI. Protocol I/O, timeout, and local
   // process cleanup still execute against real Node child processes.
