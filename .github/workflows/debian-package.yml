@@ -1,33 +1,74 @@
-name: Debian package
+name: Build Debian and Ubuntu packages
 
 on:
+  workflow_call:
   workflow_dispatch:
-  push:
-    tags:
-      - "v*"
+  pull_request:
+    paths:
+      - "package*.json"
+      - "packaging/**"
+      - ".github/workflows/debian-package.yml"
+      - ".github/workflows/deploy-apt-repo.yml"
 
 permissions:
   contents: read
 
 jobs:
   build-amd64:
+    name: Build and install (${{ matrix.codename }}, amd64)
     runs-on: ubuntu-24.04
-    # Build against the only published target: Debian 13 (Trixie).
-    container: debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - codename: trixie
+            image: debian:trixie-slim@sha256:62bd423aeee912639ca8ee681c2b762cb3e25137e0a92b20be455898a9f034ad
+            revision: ""
+          - codename: noble
+            image: ubuntu:noble@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+            revision: "-1~ubuntu24.04.1"
+          - codename: resolute
+            image: ubuntu:resolute@sha256:d66b366dac61b575bee2aef07e9c26e8070096fbe84a3d4d3eb0da069b5d76db
+            revision: "-1~ubuntu26.04.1"
+    container: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEBIAN_FRONTEND: noninteractive
     steps:
       - name: Install build tools
+        env:
+          EXPECTED_CODENAME: ${{ matrix.codename }}
         run: |
+          . /etc/os-release
+          test "$VERSION_CODENAME" = "$EXPECTED_CODENAME"
+          test "$(dpkg --print-architecture)" = amd64
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates curl dpkg-dev git g++ make python3 xz-utils
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Build package
         run: packaging/debian/build-deb.sh
-      - name: Inspect package
+      - name: Install package and test bundled SQLite as the service user
+        env:
+          EXPECTED_REVISION: ${{ matrix.revision }}
         run: |
-          dpkg-deb --info dist/debian/mailbridge_*_amd64.deb
-          dpkg-deb --contents dist/debian/mailbridge_*_amd64.deb
+          apt-get install -y --no-install-recommends ./dist/debian/mailbridge_*_amd64.deb
+          upstream_version="$(/opt/mailbridge/node/bin/node -p 'require("./package.json").version')"
+          test "$(dpkg-query -W -f='${Status} ${Architecture} ${Version}' mailbridge)" = "install ok installed amd64 ${upstream_version}${EXPECTED_REVISION}"
+          cd /opt/mailbridge/app
+          runuser -u mailbridge -- /opt/mailbridge/node/bin/node <<'JS'
+          const assert = require('node:assert/strict');
+          const sqlite3 = require('sqlite3');
+          const db = new sqlite3.Database(':memory:');
+          db.get('SELECT 42 AS answer', (error, row) => {
+            assert.ifError(error);
+            assert.equal(row.answer, 42);
+            db.close((error) => assert.ifError(error));
+          });
+          JS
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mailbridge-debian-amd64
+          name: mailbridge-${{ matrix.codename }}-amd64
           path: dist/debian/mailbridge_*_amd64.deb
           if-no-files-found: error

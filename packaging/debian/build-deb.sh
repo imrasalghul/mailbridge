@@ -12,6 +12,16 @@ if [[ ! "$package_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+~.-][0-9A-Za-z.+~-]+)?$ 
   exit 2
 fi
 
+# Ubuntu suites share an APT pool, so each native build needs a distinct version.
+. /etc/os-release
+if [[ "$ID" == ubuntu ]]; then
+  if [[ ! "${VERSION_ID:-}" =~ ^[0-9]+\.[0-9]+$ ]]; then
+    echo "Invalid Ubuntu VERSION_ID: ${VERSION_ID:-<empty>}" >&2
+    exit 2
+  fi
+  package_version="${package_version}-1~ubuntu${VERSION_ID}.1"
+fi
+
 case "$architecture" in
   amd64) node_arch="x64" ;;
   arm64) node_arch="arm64" ;;
@@ -56,7 +66,14 @@ cp -a "$repo_dir/lib" "$repo_dir/scripts" "$app_dir/"
 install -m 0644 "$repo_dir/server.js" "$repo_dir/worker.js" "$app_dir/"
 (
   cd "$app_dir"
-  PATH="${node_dir}/bin:$PATH" npm ci --omit=dev --ignore-scripts=false
+  # Compile sqlite3 on the target distribution using the bundled Node's headers.
+  PATH="${node_dir}/bin:$PATH" npm_config_build_from_source=sqlite3 \
+    npm_package_config_node_gyp_nodedir="${build_dir}/node-v${node_version}-linux-${node_arch}" \
+    npm ci --omit=dev --ignore-scripts=false
+  sqlite_build=node_modules/sqlite3/build
+  test -f "${sqlite_build}/Release/node_sqlite3.node"
+  find "$sqlite_build" -mindepth 1 ! -path "${sqlite_build}/Release" \
+    ! -path "${sqlite_build}/Release/node_sqlite3.node" -delete
   npm cache clean --force >/dev/null 2>&1 || true
 )
 

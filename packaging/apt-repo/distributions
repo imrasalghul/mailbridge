@@ -5,3 +5,19 @@ Suite: trixie
 Architectures: amd64
 Components: main
 Description: Alghul packages for Debian 13 (Trixie)
+
+Origin: Alghul
+Label: Alghul Packages
+Codename: noble
+Suite: noble
+Architectures: amd64
+Components: main
+Description: Alghul packages for Ubuntu 24.04 LTS (Noble)
+
+Origin: Alghul
+Label: Alghul Packages
+Codename: resolute
+Suite: resolute
+Architectures: amd64
+Components: main
+Description: Alghul packages for Ubuntu 26.04 LTS (Resolute)

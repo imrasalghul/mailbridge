@@ -4,6 +4,10 @@
 
 Thank you to first-time contributor [@meceware](https://github.com/meceware) for the delivery recovery and message fidelity improvements in [#22](https://github.com/imrasalghul/mailbridge/pull/22) and the Worker redirect fix in [#24](https://github.com/imrasalghul/mailbridge/pull/24).
 
+### Packaging
+
+- Mailbridge builds and tests native amd64 packages on Debian 13, Ubuntu 24.04 LTS and Ubuntu 26.04 LTS. Each release has its own signed APT index.
+
 ### Fixes
 
 - Rotated the Debian archive signing key. Existing APT installations can refresh their keyring using the [Debian installation instructions](README.md#debian-ubuntu-and-proxmox-mail-gateway).

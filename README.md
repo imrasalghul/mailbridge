@@ -2,7 +2,7 @@
 
 Mailbridge connects Cloudflare Email Routing to a private SMTP server. An Email Worker encrypts inbound mail, and the Node.js service decrypts and screens it before local delivery. The optional outbound relay sends trusted SMTP traffic through Cloudflare Email Service or a provider plugin.
 
-Use Docker Compose for a checkout or install the Debian package for a systemd service. The wiki covers deployment, configuration and troubleshooting. [Mailbridge Wiki](https://github.com/imrasalghul/mailbridge/wiki)
+Use Docker Compose for a checkout or install the APT package on Debian or Ubuntu for a systemd service. The wiki covers deployment, configuration and troubleshooting. [Mailbridge Wiki](https://github.com/imrasalghul/mailbridge/wiki)
 
 ## Architecture
 
@@ -33,7 +33,7 @@ trusted CIDR-restricted SMTP client
 
 ## Quick Start
 
-For the Compose installation, you need Node.js 22.23.4 or newer, Docker with Compose, a private SMTP server and access to Cloudflare Email Routing, Workers, R2 and Queues. For a systemd installation, follow the [Debian package instructions](#debian-ubuntu-and-proxmox-mail-gateway).
+For the Compose installation, you need Node.js 22.23.4 or newer, Docker with Compose, a private SMTP server and access to Cloudflare Email Routing, Workers, R2 and Queues. For a systemd installation, follow the [APT installation instructions](#debian-ubuntu-and-proxmox-mail-gateway).
 
 ```bash
 git clone https://github.com/imrasalghul/mailbridge.git
@@ -127,12 +127,12 @@ Networking defaults to `MAILBRIDGE_PLUGIN_DOCKER_NETWORK=none`. Providers that c
 
 ## Debian, Ubuntu, and Proxmox Mail Gateway
 
-The published amd64 package targets Debian 13 (Trixie). For a Proxmox deployment, use a dedicated Debian 13 LXC or VM.
+The APT repository provides native amd64 packages for Debian 13 (Trixie), Ubuntu 24.04 LTS (Noble) and Ubuntu 26.04 LTS (Resolute). For a Proxmox deployment, use a dedicated Debian 13 LXC or VM.
 
 The archive signing key changed on November 29, 2026. Its primary fingerprint is
 `E2CCE9ECEB4941A948EE73A63E8DF873D015C42B`. A copy of the [public key](packaging/apt-repo/archive-key.asc) is also kept in this repository.
 
-On a fresh Debian 13 system, install the tools needed to configure APT.
+On a fresh Debian or Ubuntu system, install the tools needed to configure APT.
 
 ```bash
 sudo apt-get update
@@ -159,9 +159,9 @@ On a new installation, add the package source and install Mailbridge.
 
 ```bash
 . /etc/os-release
-case "$VERSION_CODENAME" in
-  trixie) ;;
-  *) echo "Unsupported distribution: $VERSION_CODENAME" >&2; exit 1 ;;
+case "$ID/$VERSION_CODENAME/$(dpkg --print-architecture)" in
+  debian/trixie/amd64|ubuntu/noble/amd64|ubuntu/resolute/amd64) ;;
+  *) echo "Unsupported APT target: $ID $VERSION_CODENAME $(dpkg --print-architecture)" >&2; exit 1 ;;
 esac
 
 echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/mailbridge-archive-keyring.gpg] https://deb.alghul.com $VERSION_CODENAME main" \

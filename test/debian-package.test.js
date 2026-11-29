@@ -51,11 +51,17 @@ test('Debian builder pins and verifies the bundled Node runtime', () => {
   assert.match(builder, /dpkg-deb --root-owner-group --build/);
 });
 
-test('APT repository publishes only Debian Trixie', () => {
-  const distributions = read('packaging/apt-repo/distributions');
-  assert.match(distributions, /^Codename: trixie$/m);
-  assert.doesNotMatch(distributions, /^Codename: (?:bullseye|bookworm|noble|resolute)$/m);
-  assert.doesNotMatch(distributions, /^Architectures:.*arm64/m);
+test('APT repository has an amd64 suite for each native package build', () => {
+  const distributions = read('packaging/apt-repo/distributions').trim().split(/\r?\n\s*\r?\n/);
+  const builds = read('.github/workflows/debian-package.yml');
+  const suites = distributions.map(distribution => {
+    const codename = distribution.match(/^Codename: (\w+)$/m)[1];
+    assert.match(distribution, /^Architectures: amd64$/m);
+    assert.match(distribution, new RegExp('^Suite: ' + codename + '$', 'm'));
+    assert.ok(builds.includes(codename), 'Missing native package build for ' + codename);
+    return codename;
+  });
+  assert.deepEqual(suites.sort(), ['noble', 'resolute', 'trixie']);
 });
 
 test('APT publisher preserves history and signs both repository metadata formats', () => {
