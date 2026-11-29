@@ -6,6 +6,7 @@ Thank you to first-time contributor [@meceware](https://github.com/meceware) for
 
 ### Fixes
 
+- Rotated the Debian archive signing key. Existing APT installations can refresh their keyring using the [Debian installation instructions](README.md#debian-ubuntu-and-proxmox-mail-gateway).
 - The Worker no longer passes `redirect: "error"` to `fetch` with redirects off (the modern default), which Cloudflare Workers reject: every queue delivery threw a `TypeError` and mail stayed in R2 (#23). It now uses `redirect: "manual"`: a redirect is never followed, so the webhook secret isn't sent elsewhere, and the delivery is retried.
 
 ### Dependencies

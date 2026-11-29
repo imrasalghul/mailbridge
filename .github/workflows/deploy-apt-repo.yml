@@ -65,14 +65,16 @@ jobs:
       - name: Import signing key
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
           set -Eeuo pipefail
           [ -n "$GPG_PRIVATE_KEY" ] || { echo "GPG_PRIVATE_KEY is not configured" >&2; exit 2; }
           mkdir -m 700 -p "$GNUPGHOME"
           printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
-          fingerprint="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1 == "fpr" { print $10; exit }')"
-          [ -n "$fingerprint" ] || { echo "No secret signing key was imported" >&2; exit 2; }
+          fingerprint="$(gpg --batch --with-colons --show-keys packaging/apt-repo/archive-key.asc | awk -F: '$1 == "pub" { primary = 1 } $1 == "fpr" && primary { print $10; primary = 0 }')"
+          [ -n "$fingerprint" ] && gpg --batch --list-secret-keys "$fingerprint" >/dev/null || {
+            echo "GPG_PRIVATE_KEY must match the archive public key in packaging/apt-repo/archive-key.asc" >&2
+            exit 2
+          }
           printf 'GPG_FINGERPRINT=%s\n' "$fingerprint" >> "$GITHUB_ENV"
 
       - name: Download existing repository from the R2 S3 API
@@ -117,10 +119,10 @@ jobs:
           for codename in trixie; do
             release="apt-repo/dists/${codename}/Release"
             rm -f "${release}.gpg" "apt-repo/dists/${codename}/InRelease"
-            gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
-              --local-user "$GPG_FINGERPRINT" --armor --detach-sign -o "${release}.gpg" "$release"
-            gpg --batch --yes --pinentry-mode loopback --passphrase "$GPG_PASSPHRASE" \
-              --local-user "$GPG_FINGERPRINT" --armor --clearsign -o "apt-repo/dists/${codename}/InRelease" "$release"
+            gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+              --local-user "$GPG_FINGERPRINT" --armor --detach-sign -o "${release}.gpg" "$release" <<< "$GPG_PASSPHRASE"
+            gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
+              --local-user "$GPG_FINGERPRINT" --armor --clearsign -o "apt-repo/dists/${codename}/InRelease" "$release" <<< "$GPG_PASSPHRASE"
           done
 
       - name: Upload repository to R2

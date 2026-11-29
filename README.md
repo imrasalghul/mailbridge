@@ -129,15 +129,35 @@ Networking defaults to `MAILBRIDGE_PLUGIN_DOCKER_NETWORK=none`. Providers that c
 
 The published amd64 package targets Debian 13 (Trixie). For a Proxmox deployment, use a dedicated Debian 13 LXC or VM.
 
-Add the repository signing key, check the Debian release and install the package.
+The archive signing key changed on November 29, 2026. Its primary fingerprint is
+`E2CCE9ECEB4941A948EE73A63E8DF873D015C42B`. A copy of the [public key](packaging/apt-repo/archive-key.asc) is also kept in this repository.
+
+On a fresh Debian 13 system, install the tools needed to configure APT.
 
 ```bash
 sudo apt-get update
 sudo apt-get install -y ca-certificates curl gnupg
-sudo install -d -m 0755 /etc/apt/keyrings
-curl -fsSL https://deb.alghul.com/gpg.key \
-  | sudo gpg --dearmor --yes -o /etc/apt/keyrings/mailbridge-archive-keyring.gpg
+```
 
+For both new and existing installations, run the following block to install the current key. It exports only the key matching the published fingerprint. Existing installations can then run `sudo apt-get update` with their current source entry.
+
+```bash
+(
+  set -eu
+  keydir=$(mktemp -d)
+  trap 'rm -rf -- "$keydir"' EXIT
+  curl -fsSL https://deb.alghul.com/gpg.key -o "$keydir/archive.asc"
+  gpg --batch --homedir "$keydir" --import "$keydir/archive.asc"
+  gpg --batch --homedir "$keydir" --export E2CCE9ECEB4941A948EE73A63E8DF873D015C42B > "$keydir/archive.gpg"
+  test -s "$keydir/archive.gpg"
+  sudo install -d -m 0755 /etc/apt/keyrings
+  sudo install -m 0644 "$keydir/archive.gpg" /etc/apt/keyrings/mailbridge-archive-keyring.gpg
+)
+```
+
+On a new installation, add the package source and install Mailbridge.
+
+```bash
 . /etc/os-release
 case "$VERSION_CODENAME" in
   trixie) ;;
