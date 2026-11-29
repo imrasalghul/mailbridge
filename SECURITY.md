@@ -1,13 +1,11 @@
-# Security Policy
+# Security policy
 
-## Supported Versions
+## Supported version
 
-| Version | Supported          |
-| ------- | ------------------ |
-| 1.3.2   | :white_check_mark: |
+Mailbridge [1.4.4](https://github.com/imrasalghul/mailbridge/releases/tag/v1.4.4) is the current supported release. If you install Mailbridge through APT, the [Debian and Ubuntu installation instructions](README.md#debian-ubuntu-and-proxmox-mail-gateway) explain how to verify the archive signing key and refresh an existing keyring.
 
-## Reporting a Vulnerability
+## Reporting a vulnerability
 
-We stan responsible disclosure. If you find anything that has the potential to harm masses, please email me at mailbridge@alghul.com (I get alerts for this one). 
-Please give me at least seventy-two (72) hours before publicly making a GitHub issue to ensure that I have enough time to push out a fix before a vulnerability is discovered.
+Email [mailbridge@alghul.com](mailto:mailbridge@alghul.com) privately if you find a security issue, even if it affects only one installation. Please allow at least 72 hours after your report before opening a public issue or sharing the details. This gives the maintainer time to investigate and coordinate a fix with you.
 
+Include the Mailbridge version, how you installed it, which component is affected, and what someone could do as a result. Steps that demonstrate the issue with a test message are especially helpful. Redact email addresses, message contents, credentials, and private keys from any logs or configuration you share.
