@@ -2,7 +2,7 @@
 
 ## Supported version
 
-Mailbridge [1.4.4](https://github.com/imrasalghul/mailbridge/releases/tag/v1.4.4) is the current supported release. If you install Mailbridge through APT, the [Debian and Ubuntu installation instructions](README.md#debian-ubuntu-and-proxmox-mail-gateway) explain how to verify the archive signing key and refresh an existing keyring.
+Mailbridge [1.4.5](https://github.com/imrasalghul/mailbridge/releases/tag/v1.4.5) is the current supported release. If you install Mailbridge through APT, the [Debian and Ubuntu installation instructions](README.md#debian-ubuntu-and-proxmox-mail-gateway) explain how to verify the archive signing key and refresh an existing keyring.
 
 ## Reporting a vulnerability
 

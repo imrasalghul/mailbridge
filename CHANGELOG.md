@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.4.5 — 2026-11-29
+
+### Security
+
+- The Debian and Ubuntu packages, Mailbridge container, and default plugin container use Node.js 22.23.5, which includes the [November 11 security fixes](https://nodejs.org/en/blog/vulnerability/november-2026-security-releases/).
+- Source installations require Node.js 22.23.5 or newer. Existing APT installations can upgrade with `sudo apt update && sudo apt install --only-upgrade mailbridge`.
+
 ## 1.4.4
 
 Thank you to first-time contributor [@meceware](https://github.com/meceware) for the delivery recovery and message fidelity improvements in [#22](https://github.com/imrasalghul/mailbridge/pull/22) and the Worker redirect fix in [#24](https://github.com/imrasalghul/mailbridge/pull/24).
@@ -16,8 +23,6 @@ Thank you to first-time contributor [@meceware](https://github.com/meceware) for
 - The Worker no longer passes `redirect: "error"` to `fetch` with redirects off (the modern default), which Cloudflare Workers reject: every queue delivery threw a `TypeError` and mail stayed in R2 (#23). It now uses `redirect: "manual"`: a redirect is never followed, so the webhook secret isn't sent elsewhere, and the delivery is retried.
 
 ### Dependencies
-
-- The Debian and Ubuntu packages, Mailbridge container, and default plugin container use Node.js 22.23.5, which includes the [November 11 security fixes](https://nodejs.org/en/blog/vulnerability/november-2026-security-releases/).
 
 - Update body-parser to 2.4.0 and follow-redirects to 1.16.3 for their HTTP request and redirect security fixes. Guided setup and Worker builds now use the same pinned Wrangler 4.169.0 release.
 
