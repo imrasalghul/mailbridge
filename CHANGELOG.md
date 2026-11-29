@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 1.4.4
+
+Thank you to first-time contributor [@meceware](https://github.com/meceware) for the delivery recovery and message fidelity improvements in [#22](https://github.com/imrasalghul/mailbridge/pull/22) and the Worker redirect fix in [#24](https://github.com/imrasalghul/mailbridge/pull/24).
 
 ### Fixes
 
@@ -11,9 +13,17 @@
 - Re-send stored mail after outages longer than the queue's retries. The Worker resumes its R2 scan across cron runs and only re-queues older `inbound/` objects once the backend confirms delivery receipts are active. Every swept handoff requires a receipt. Fresh modern setup adds the setting and a 30-minute trigger when delivery receipts are on.
 - Keep undeliverable mail instead of deleting it (`MAILBRIDGE_KEEP_FAILED`, modern default). The Worker moves rejected objects to `failed/` in R2 and the recovery endpoint accepts `failed/` keys. The local queue parks items at `QUEUE_MAX_ATTEMPTS` and retries them every `QUEUE_PARKED_RETRY_MINUTES`; permanent failures are parked without automatic retries. New `npm run queue` lists, retries and deletes queue items using metadata only, and reads a linked `.env` only where `npm run plugins` does (`MAILBRIDGE_STRICT_FILE_READS=false`). Replaying a `failed/` object forgets its earlier rejection receipt (never a completed delivery), so it is processed again.
 
+### Plugins
+
+- Setup validates settings and required credentials before saving them or enabling a plugin. You can retry the same verified npm release after correcting a setting. If another operator changes the configuration or replaces a selected release while setup is open, setup asks you to rerun it and preserves their changes.
+- Mailbridge detects overlapping plugin environment keys and reserves host settings. Operators running a process-mode health test on Debian should use the `mailbridge` service account. Managed health tests verify the installed files before starting a plugin.
+- Mail delivery uses the same plugin release for configuration, execution, and audit records during upgrades and rollbacks. Public health checks use a background integrity check. The Worker's authenticated recovery probe checks the inbound pipeline so an unavailable outbound provider can’t hold up inbound redelivery.
+- The [plugin development guide](docs/PLUGIN_DEVELOPMENT.md) walks through building a plugin, testing it with a sample message, and managing installed releases.
+- Provider requests now allow for base64 overhead when forwarding messages at the default 50 MiB SMTP limit.
+
 ### Message fidelity
 
-- Keep each message's exact bytes (`MAILBRIDGE_RAW_ENCODING=base64`, modern default). 8-bit mail in charsets other than UTF-8 no longer loses characters or breaks its DKIM signature. The backend accepts both payload formats, adds its headers by editing only the header block, and sends SpamAssassin the original bytes.
+- The modern Worker sends the original message bytes with `MAILBRIDGE_RAW_ENCODING=base64`. This preserves non-UTF-8 mail and avoids breaking DKIM signatures during the Worker handoff. The backend accepts both payload formats and sends SpamAssassin the original bytes.
 - Encode Worker payloads in 32 KiB chunks (or natively where available) instead of one character at a time, so messages of several MB stay within the Worker's CPU budget.
 
 ### Upgrade notes

@@ -66,6 +66,7 @@ install -m 0644 "$repo_dir/packaging/debian/mailbridge.service" "${stage_dir}/us
 install -m 0644 "$repo_dir/.env.example" "${stage_dir}/usr/share/doc/mailbridge/mailbridge.env.example"
 install -m 0644 "$repo_dir/wrangler.example.toml" "${stage_dir}/usr/share/doc/mailbridge/wrangler.example.toml"
 install -m 0644 "$repo_dir/README.md" "${stage_dir}/usr/share/doc/mailbridge/README.md"
+install -D -m 0644 "$repo_dir/docs/PLUGIN_DEVELOPMENT.md" "${stage_dir}/usr/share/doc/mailbridge/docs/PLUGIN_DEVELOPMENT.md"
 install -m 0644 "$repo_dir/LICENSE" "${stage_dir}/usr/share/doc/mailbridge/copyright"
 gzip -9n "${stage_dir}/usr/share/doc/mailbridge/README.md"
 

@@ -195,7 +195,9 @@ sudo -u mailbridge -- /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/
 sudo /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/plugins.js --system enable retired-alias
 ```
 
-The CLI verifies a managed release before running its health handler in either profile. A passed probe confirms only what the handler checked. Use synthetic mail in a staging service to verify delivery, rejection and retry behavior. The setup assistant can also install and configure selected packages. It checks the selected configuration before enabling them.
+The CLI verifies a managed release before running its health handler in either profile. A passed probe confirms only what the handler checked. Use synthetic mail in a staging service to verify delivery, rejection and retry behavior.
+
+You can also install a plugin through the setup assistant. If a required value is missing or invalid, the candidate stays disabled. Correct the value and rerun setup with the same package and version to reuse the verified download. Setup checks the selected releases again before saving. If someone has changed the settings or replaced a release while you were answering the prompts, rerun setup to pick up their changes.
 
 To upgrade, publish the next version, prepare any new fields and run `npm run plugins -- upgrade @your-scope/mailbridge-retired-alias@1.0.1`. Activation checks the candidate before switching the registry to the new release. Upgrades preserve the enabled flag. To probe the new version before it handles production mail, use staging or disable the plugin before upgrading. Disabling removes it from processing, so account for the traffic that would normally use it.
 
