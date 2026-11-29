@@ -1,8 +1,8 @@
 # Mailbridge
 
-Mailbridge is a security-focused Node.js mail gateway that connects Cloudflare Email Routing to a private SMTP server. It can also relay trusted outbound SMTP traffic through SendGrid, Resend, Mailgun, or Cloudflare Email Service.
+Mailbridge connects Cloudflare Email Routing to a private SMTP server. An Email Worker encrypts inbound mail, and the Node.js service decrypts and screens it before local delivery. The optional outbound relay sends trusted SMTP traffic through Cloudflare Email Service or a provider plugin.
 
-For complete installation, architecture, configuration, security, operations, and troubleshooting documentation, use the **[Mailbridge Wiki](https://github.com/imrasalghul/mailbridge/wiki)**.
+Use Docker Compose for a checkout or install the Debian package for a systemd service. The wiki covers deployment, configuration and troubleshooting. [Mailbridge Wiki](https://github.com/imrasalghul/mailbridge/wiki)
 
 ## Architecture
 
@@ -19,94 +19,67 @@ Cloudflare Email Routing
 Outbound:
 trusted CIDR-restricted SMTP client
 -> Mailbridge relay
--> SendGrid / Resend / Mailgun / Cloudflare Email Service
+-> Cloudflare Email Service or configured provider plugin
 ```
 
 ## Highlights
 
-- Public-key envelope encryption before inbound mail reaches R2
-- Authenticated Worker-to-Mailbridge webhook delivery
-- SpamAssassin with local `spamd` or Postmark SpamCheck mode
-- Optional Spamhaus and AI secondary screening
-- Exchange-friendly spam headers and optional subject tagging
-- Verified TLS support for private SMTP delivery
-- Optional STARTTLS and CIDR-restricted outbound SMTP relay
-- Configurable SMTP DATA size limit
-- Four outbound provider integrations
-- Encrypted local retry queue with separate secret storage
-- Audit-only SQLite event database
-- Optional in-container Cloudflare Tunnel
-- Interactive configuration generator
-- Exact-version plugins for inbound scanning, message transformation and outbound delivery
+- Public-key encryption before R2 storage and authenticated delivery to Mailbridge
+- SpamAssassin scoring via local `spamd` or Postmark SpamCheck, with optional reputation and classification plugins
+- Exchange-compatible spam headers, optional subject tagging and verified TLS for private SMTP delivery
+- CIDR-restricted outbound relay with optional STARTTLS and configurable message size
+- Encrypted local retries, SQLite audit events and optional delivery receipts
+- Interactive setup and optional in-container Cloudflare Tunnel
 
 ## Quick Start
 
-Requirements:
-
-- Node.js 22.23.4 or newer (packaged runtime: 22.23.4)
-- Docker with Docker Compose
-- Cloudflare Email Routing, Workers, R2, and Queues
-- A private SMTP server
-
-Clone the repository, install dependencies, and start the interactive setup:
+For the Compose installation, you need Node.js 22.23.4 or newer, Docker with Compose, a private SMTP server and access to Cloudflare Email Routing, Workers, R2 and Queues. For a systemd installation, follow the [Debian package instructions](#debian-ubuntu-and-proxmox-mail-gateway).
 
 ```bash
-npm install
+git clone https://github.com/imrasalghul/mailbridge.git
+cd mailbridge
+npm ci
 npm run setup
 ```
 
-The assistant creates `.env`, `wrangler.toml`, runtime directories, independent webhook secrets, the local queue master key, and the RSA keypair used for encrypted R2 handoff. It asks before overwriting existing configuration. Reruns retain existing secrets, keypairs, provider selection, and plugin settings. Restore a missing queue master key from backup before running setup when queued mail exists; generating a replacement cannot decrypt that mail. Secret values are not printed in setup's deployment instructions.
+Setup creates `.env`, `wrangler.toml`, runtime directories, webhook secrets, a queue master key and the RSA keypair for the encrypted R2 handoff. It asks before overwriting configuration and preserves existing keys and settings on reruns. If the queue master key is missing and queued mail exists, restore the original key from backup before running setup.
 
-Cloudflare Email Service is built in. For another outbound provider or an optional inbound plugin, choose a trusted npm package and supply its exact version. Setup prompts for the settings declared in its manifest and checks them before enabling the selected plugin.
-
-- A **provider** receives the SMTP envelope and base64 message in a `deliver` request.
-- A **scanner** receives a `scan` request for each stage it supports. The available capabilities are `reputation` and `classification`.
-- **Middleware** receives a `transform` request just before inbound delivery. It can change the envelope, replace the message or reject it.
-
-Mailbridge starts a fresh process for each request. To build a plugin, try the runnable middleware example, then follow the wire examples for the type you need. [Plugin development guide](docs/PLUGIN_DEVELOPMENT.md)
-
-Then run the Cloudflare commands printed by the assistant and start Mailbridge:
+Follow the printed Cloudflare commands to create resources, upload Worker secrets and deploy the Worker. Then start the service and check that the health endpoint returns `OK`.
 
 ```bash
 docker compose up -d --build
 docker compose ps
-docker logs -f mail-bridge
+curl --fail http://127.0.0.1:3090/health
 ```
 
-Check the health endpoint:
-
-```bash
-curl http://127.0.0.1:3090/health
-```
-
-Expected response: `OK`.
-
-See the wiki [Quick Start](https://github.com/imrasalghul/mailbridge/wiki/Quick-Start) for resource creation, Worker secrets, deployment, and validation.
+Use `docker logs -f mail-bridge` to follow startup and delivery. [Cloudflare setup and validation](https://github.com/imrasalghul/mailbridge/wiki/Quick-Start)
 
 ## Upgrades and compatibility
 
-**New installations use the new behavior by default; compatibility is retained for existing installations.** Fresh setup and `.env.example` select `MAILBRIDGE_BEHAVIOR_PROFILE=modern`. An existing environment without that setting stays in `legacy`, and rerunning setup preserves that choice. Upgrading the package or container does not silently enable stricter plugin contracts or create a receipt database. Compatibility mode remains supported for at least the next three releases; any later removal will be announced before it takes effect.
-
-Compatibility concerns configuration and plugin interfaces. Both profiles keep the current Node.js requirement and dependency pins, authenticated webhooks, encrypted storage, safe error responses, correct SMTP retries, Unicode handling, and fixes that prevent audit failures from duplicating delivery. Envelope-only outbound recipients remain hidden in Bcc in both profiles.
+Fresh setup and `.env.example` select `MAILBRIDGE_BEHAVIOR_PROFILE=modern`. An existing installation without a profile setting stays on `legacy` after an upgrade or a setup rerun. Both profiles require the same Node.js version, authenticate webhook deliveries and encrypt stored mail. The legacy profile remains supported for at least the next three releases. Any later removal will be announced in advance.
 
 | Setting | Existing environment / `legacy` | Fresh setup / `modern` |
 | --- | --- | --- |
-| `MAILBRIDGE_PLUGIN_STRICT` | `false`: existing discovery, response conventions, fallback for eligible unscoped secrets | `true`: explicit enabled registry, installed-file verification, typed configuration/responses, namespaced secrets |
-| `MAILBRIDGE_DELIVERY_RECEIPTS` | `false`: repeated handoffs remain separate deliveries | `true`: durable deduplication and delivery-ID checks |
-| `MAILBRIDGE_HTTP_ALLOW_REDIRECTS` | `true`: preserve redirect-based routes | `false`: require the final backend/Worker URL |
-| `MAILBRIDGE_HTTP_TIMEOUT_MS` | No additional Worker handoff timeout | `120000` ms; `0` disables it |
+| `MAILBRIDGE_PLUGIN_STRICT` | `false` (existing discovery and response formats, eligible unscoped secrets) | `true` (enabled registry entries, verified files, typed settings and responses, namespaced secrets) |
+| `MAILBRIDGE_DELIVERY_RECEIPTS` | `false` (each handoff is a separate delivery) | `true` (durable deduplication and delivery-ID checks) |
+| `MAILBRIDGE_HTTP_ALLOW_REDIRECTS` | `true` (allow redirect-based routes) | `false` (require the final backend or Worker URL) |
+| `MAILBRIDGE_HTTP_TIMEOUT_MS` | No additional Worker handoff timeout | `120000` ms (use `0` to disable) |
 | `MAILBRIDGE_LOG_FORMAT` | `text`, preserving prefixes with escaped control characters | `json` |
-| `MAILBRIDGE_STRICT_FILE_READS` | `false`: preserve operator-configured file links during setup | `true`: reject linked setup configuration/key files |
+| `MAILBRIDGE_STRICT_FILE_READS` | `false` (follow operator-configured file links during setup) | `true` (reject links to setup configuration or keys) |
 | `MAILBRIDGE_DEAD_LETTER_QUEUE` | Setup retains an existing binding without requiring a new queue | Setup creates/configures a dead-letter queue |
-| `MAILBRIDGE_KEEP_FAILED` (backend and Worker) | `false`: the Worker deletes rejected mail; the local queue drops items at `QUEUE_MAX_ATTEMPTS` or on a permanent failure | `true`: rejected mail is kept under `failed/` in R2; queue items are parked instead of dropped |
-| `MAILBRIDGE_RAW_ENCODING` (Worker) | `text`: the message is decoded as UTF-8, as earlier backends expect | `base64`: the message's exact bytes, so 8-bit mail in any charset and its DKIM signature survive |
-| `MAILBRIDGE_SWEEP` (Worker) | Not set: no scheduled re-send | Setup sets it with a 30-minute cron trigger when delivery receipts are on |
+| `MAILBRIDGE_KEEP_FAILED` (backend and Worker) | `false` (delete rejected R2 mail and drop exhausted or permanently failed local queue items) | `true` (retain rejected mail under `failed/` in R2 and park failed local queue items) |
+| `MAILBRIDGE_RAW_ENCODING` (Worker) | `text` (decode the message as UTF-8 for older backends) | `base64` (preserve the original bytes across the Worker-to-backend handoff) |
+| `MAILBRIDGE_SWEEP` (Worker) | Unset (no scheduled re-send) | Setup sets it with a 30-minute cron trigger when delivery receipts are on |
 
-Each setting can override the profile in `.env` (or `/etc/mailbridge/mailbridge.env` on Debian). Before enabling strict plugins, reinstall or upgrade each plugin to produce the full dependency lock and integrity inventory, configure namespaced secrets, and run its health check. Disable unused plugins explicitly. Legacy rollback snapshots without a full dependency lock remain usable in legacy mode.
+Override backend settings in `.env` or, on Debian, in `/etc/mailbridge/mailbridge.env`. Before enabling strict plugins, reinstall or upgrade each plugin to produce the full dependency lock and integrity inventory, configure namespaced secrets, and run its health check. Disable unused plugins explicitly. Legacy rollback snapshots without a full dependency lock remain usable in legacy mode.
 
-Restart Mailbridge after environment changes. Worker settings are separate: setup copies the profile, HTTP, recovery and raw-encoding overrides into `wrangler.toml`. For manual deployments, set those variables in the Worker's `[vars]` block or dashboard. Editing only the backend `.env` does not change an already-deployed Worker. Setup preserves existing Worker compatibility dates.
+Restart Mailbridge after changing its environment. Setup also writes the Worker settings to `wrangler.toml` and preserves its compatibility date. Manual deployments can set the same values in the Worker's `[vars]` block or dashboard. Redeploy the Worker to apply its changes.
+
+Base64 handoff preserves 8-bit mail across transport. Later changes to signed headers or message bodies, including subject tagging and plugin transformations, can invalidate a DKIM signature.
 
 ## Managing plugins
+
+Cloudflare Email Service is built in. Setup offers SendGrid, Resend, Mailgun and community providers through separately published plugins. Install a trusted provider package and select its manifest ID in `RELAY_UPSTREAM_PROVIDER`. Inbound scanners handle reputation or classification. Middleware can change the envelope, replace the message or reject it before local delivery. Setup accepts exact npm package versions, prompts for their settings and checks the selected configuration before enabling them.
 
 From a checkout, run these commands on the host that owns the plugin files. The standard Compose service mounts the plugin tree read-only. The CLI maps its `/app/data` paths back to the checkout's `data` directory. Substitute the published package name and manifest ID.
 
@@ -154,9 +127,9 @@ Networking defaults to `MAILBRIDGE_PLUGIN_DOCKER_NETWORK=none`. Providers that c
 
 ## Debian, Ubuntu, and Proxmox Mail Gateway
 
-The amd64 package and APT repository support Debian 13 (Trixie) only. Install Mailbridge in a dedicated Debian 13 LXC or VM instead of directly on the Proxmox VE virtualization host.
+The published amd64 package targets Debian 13 (Trixie). For a Proxmox deployment, use a dedicated Debian 13 LXC or VM.
 
-Install the repository signing key and select the current distribution codename:
+Add the repository signing key, check the Debian release and install the package.
 
 ```bash
 sudo apt-get update
@@ -177,7 +150,7 @@ sudo apt-get update
 sudo apt-get install mailbridge
 ```
 
-Run the interactive configuration assistant, review the generated settings, and start the service:
+Run setup, review the generated settings and start the service.
 
 ```bash
 sudo mailbridge-setup
@@ -186,7 +159,7 @@ sudo systemctl enable --now mailbridge
 sudo systemctl status mailbridge
 ```
 
-The assistant creates the long runtime configuration, local encryption keys, queue secret, and Cloudflare Worker configuration. Follow its printed Wrangler commands to upload Worker secrets and deploy the Worker; never upload the generated private key.
+Setup writes system configuration under `/etc/mailbridge` and stores queue data in `/var/lib/mailbridge`. Follow its printed Wrangler commands to upload the Worker secrets and deploy the Worker. Keep the R2 decryption private key on the Mailbridge host.
 
 ## Security Defaults
 
@@ -197,7 +170,7 @@ The assistant creates the long runtime configuration, local encryption keys, que
 - Relay STARTTLS and private SMTP certificate verification are preferred.
 - Spam filtering fails closed unless explicitly configured otherwise.
 - Spamhaus and AI screening are disabled by default.
-- Generated secret-bearing configuration files use mode `0600`.
+- Setup writes the checkout's `.env` with mode `0600`. On Debian, the system environment file is readable by root and the `mailbridge` service group (mode `0640`).
 
 Never commit `.env`, live `wrangler.toml`, private keys, provider credentials, tunnel tokens, `data/`, or `secrets/`.
 
@@ -205,18 +178,31 @@ Read the complete [Security Model](https://github.com/imrasalghul/mailbridge/wik
 
 ## Delivery retries and recovery
 
-The Worker supplies a stable delivery identity for each R2 object. With MAILBRIDGE_DELIVERY_RECEIPTS=true (the modern default), Mailbridge stores completed outcomes in `DATA_DIR/delivery-receipts.db`; repeated or concurrent handoffs reuse those outcomes. This prevents another SMTP delivery when the original HTTP response or R2 cleanup fails. Back up this database along with the queue and its keys, and retain it while an R2 object or queue reference might still be replayed. Receipts contain identifiers, hashes, and generic outcomes, not raw mail. SMTP itself cannot guarantee exactly-once delivery if the process crashes after the remote server accepts mail but before the receipt is saved, or if the SMTP acknowledgement is lost.
+The Worker uses each R2 object's stable delivery ID for every attempt. With `MAILBRIDGE_DELIVERY_RECEIPTS=true` (the modern default), Mailbridge records completed outcomes in `DATA_DIR/delivery-receipts.db`. If the HTTP response or R2 cleanup fails after a receipt is saved, a repeated handoff reuses the outcome. Back up the receipt database with the queue and its keys, and retain the database while any references might be replayed. It holds identifiers, hashes and generic outcomes. A crash between SMTP acceptance and saving the receipt, or a lost SMTP acknowledgement, can still lead to duplicate delivery.
 
-SMTP 4xx failures enter the encrypted local retry queue; SMTP 5xx rejections return HTTP 422. Only explicit HTTP 400, 406, 413, or 422 responses count as rejections. Authentication, configuration, timeout, throttling, and server failures retry without touching R2 ciphertext.
+For inbound mail, temporary SMTP failures enter the encrypted local queue. Permanent SMTP rejections return HTTP 422. The Worker treats HTTP 400, 406, 413 and 422 as rejections and retries authentication, timeout, throttling and server failures. Because Cloudflare has already accepted the message, monitor failed deliveries on the bridge.
 
-Cloudflare has already accepted every message, so a sender never gets a bounce for mail Mailbridge can't deliver. With `MAILBRIDGE_KEEP_FAILED=true` (the modern default), nothing undeliverable is deleted automatically:
+With `MAILBRIDGE_KEEP_FAILED=true`, the modern default, two places can hold mail for recovery.
 
-- **Worker:** a rejected message moves from `inbound/` to `failed/` in R2, still encrypted, with `failedStatus` and `failedAt` metadata. Replay it with the recovery endpoint below once the cause is fixed, or delete it yourself. A replayed message that is rejected again stays in `failed/`. Without the setting, rejected mail is deleted as before.
-- **Local queue:** an item that reaches `QUEUE_MAX_ATTEMPTS` is parked instead of dropped and retried every `QUEUE_PARKED_RETRY_MINUTES` (default 60), after newer mail. An item that gets a permanent SMTP failure is parked without automatic retries. Parked items stay encrypted on disk; `npm run queue -- list` shows them (metadata only), `npm run queue -- retry ID` (or `--all`) puts them back in the queue with a fresh attempt count, and `npm run queue -- delete ID --yes` removes one. In the container: `docker exec mail-bridge npm run queue -- list`. The Debian package has no `npm`; run the bundled Node as the service's user, so the queue files keep their owner: `sudo -u mailbridge /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/queue.js --system list` (or `retry ID`, `delete ID --yes`).
+- **R2** holds rejected inbound mail under `failed/`, still encrypted. Inspect the `failedStatus` and `failedAt` metadata, then replay the message after correcting the cause. A second rejection leaves the object under `failed/`. With this setting disabled, the Worker deletes rejected mail.
+- **The local queue** parks items that reach `QUEUE_MAX_ATTEMPTS` and retries them after newer mail at `QUEUE_PARKED_RETRY_MINUTES` intervals (default 60). Items parked after a permanent failure wait for manual action. `list` shows queue metadata. Use `retry ID` or `retry --all` to requeue parked mail with a fresh attempt count, or `delete ID --yes` to remove an item.
+
+Use the command for your installation. The Debian package bundles Node and npm privately under `/opt/mailbridge/node`. Run its queue CLI as the service account to preserve queue file ownership.
+
+```bash
+# From a checkout
+npm run queue -- list
+
+# In the running Compose container
+docker exec mail-bridge npm run queue -- list
+
+# On Debian
+sudo -u mailbridge -- /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/queue.js --system list
+```
 
 ### Re-sending after a long outage
 
-Cloudflare Queues retries a failed handoff three times (about 8 minutes) before moving it to the dead-letter queue. The encrypted object stays in R2. With `MAILBRIDGE_SWEEP = "true"` and a cron trigger, the Worker scans up to `MAILBRIDGE_SWEEP_MAX_MESSAGES` objects (default 1000) per run and re-queues `inbound/` objects older than `MAILBRIDGE_SWEEP_MIN_AGE_MINUTES` (default 60). Each run resumes where the previous one stopped and wraps after reaching the end. Objects under `failed/` are never re-sent automatically.
+The generated queue consumer allows three retries. With a dead-letter queue configured, exhausted references move there for inspection. The encrypted object stays in R2. With `MAILBRIDGE_SWEEP = "true"` and a cron trigger, the Worker scans up to `MAILBRIDGE_SWEEP_MAX_MESSAGES` objects (default 1000) per run and re-queues `inbound/` objects older than `MAILBRIDGE_SWEEP_MIN_AGE_MINUTES` (default 60). Each run resumes where the previous one stopped and wraps after reaching the end. Objects under `failed/` are never re-sent automatically.
 
 ```toml
 [vars]
@@ -226,11 +212,11 @@ MAILBRIDGE_SWEEP = "true"
 crons = ["*/30 * * * *"]
 ```
 
-The sweep requires delivery receipts (`MAILBRIDGE_DELIVERY_RECEIPTS=true` on the backend). The Worker checks for receipt support with an authenticated `GET /health` and uses `POST /api/webhook/email/recovery` for swept deliveries. Make both routes reachable on the `NODE_APP_URL` host. If you proxy a custom webhook path, also forward that path with `/recovery` appended. Fresh modern setup enables the sweep and adds the cron trigger when receipts are on. If enabling receipts on an existing installation, reconcile any R2 objects left by deliveries made while receipts were disabled before enabling the sweep. Those earlier deliveries have no receipt to match.
+The sweep requires delivery receipts (`MAILBRIDGE_DELIVERY_RECEIPTS=true` on the backend). The Worker checks inbound readiness and the active receipt marker with an authenticated `GET /health?scope=inbound` and uses `POST /api/webhook/email/recovery` for swept deliveries. Make both routes reachable on the `NODE_APP_URL` host. If you proxy a custom webhook path, also forward that path with `/recovery` appended. Fresh modern setup enables the sweep and adds the cron trigger when receipts are on. If enabling receipts on an existing installation, reconcile any R2 objects left by deliveries made while receipts were disabled before enabling the sweep. Those earlier deliveries have no receipt to match.
 
-Fresh modern setup creates `mailbridge-inbound-dead-letter` before deployment. Existing installations can opt in with `MAILBRIDGE_DEAD_LETTER_QUEUE=true` when rerunning setup, or create the queue manually and add `dead_letter_queue = "mailbridge-inbound-dead-letter"` to their queue consumer, using the actual queue name if customized. Monitor this queue: [Cloudflare moves exhausted messages to the dead-letter queue](https://developers.cloudflare.com/queues/configuration/dead-letter-queues/), whose retention is finite. The encrypted R2 object remains available for recovery even after its queue reference expires, unless a bucket lifecycle rule removes it.
+Fresh modern setup creates `mailbridge-inbound-dead-letter` before deployment. Existing installations can opt in with `MAILBRIDGE_DEAD_LETTER_QUEUE=true` when rerunning setup, or create the queue manually and add `dead_letter_queue = "mailbridge-inbound-dead-letter"` to their queue consumer, using the actual queue name if customized. Monitor the dead-letter queue before its references expire. Encrypted objects remain in R2 subject to the bucket's lifecycle rules. [Cloudflare dead-letter queues](https://developers.cloudflare.com/queues/configuration/dead-letter-queues/)
 
-After correcting the underlying delivery failure, take the `objectKey` from a dead-letter message or the R2 listing and call the authenticated recovery endpoint. This example uses the inbound `WEBHOOK_SECRET` from the local environment file and prints only the response status:
+After correcting the underlying delivery failure, take the `objectKey` from a dead-letter message or the R2 listing and call the authenticated recovery endpoint. Run this example from a checkout after substituting your Worker hostname and object key. It reads the inbound `WEBHOOK_SECRET` from `.env` and prints the HTTP status.
 
 ```bash
 node --env-file=.env --input-type=module <<'NODE'
@@ -244,7 +230,7 @@ if (response.status !== 202) process.exitCode = 1;
 NODE
 ```
 
-Replace the Worker hostname and object key. HTTP 202 means the encrypted reference was queued again; acknowledge the old dead-letter entry after this succeeds. The outbound-only secret cannot authorize recovery. Enable backend receipt support before replaying mail that might already have been accepted. Deploy the backend before the Worker when adopting modern behavior, then verify with synthetic staging mail. Legacy mode deliberately retains repeated-delivery semantics.
+Acknowledge the old dead-letter entry after the Worker returns HTTP 202, which confirms that it queued the reference again. When adopting modern recovery, deploy the backend and enable receipts before deploying the Worker. Verify the recovery path with synthetic staging mail.
 
 ## Documentation
 
@@ -274,18 +260,18 @@ docker-compose.yml Local/runtime deployment
 entrypoint.sh       Container startup and process supervision
 ```
 
-This repository contains backend and Cloudflare edge code only; there is no browser frontend.
-
 ## Development
 
+Contributors can run the test suite and validate the example Worker configuration from a checkout.
+
 ```bash
-npm install
+npm ci
 npm test
 npm audit --omit=dev
 npx --no-install wrangler deploy --dry-run --config wrangler.example.toml
 ```
 
-For container changes:
+For container changes, rebuild and inspect the startup logs.
 
 ```bash
 docker compose up -d --build
