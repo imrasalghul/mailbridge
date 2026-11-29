@@ -117,6 +117,8 @@ jobs:
           done
 
           for codename in trixie; do
+            # A previous upload may have saved the database but missed an index.
+            reprepro -b apt-repo export "$codename"
             release="apt-repo/dists/${codename}/Release"
             rm -f "${release}.gpg" "apt-repo/dists/${codename}/InRelease"
             gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 \
@@ -127,6 +129,7 @@ jobs:
 
       - name: Upload repository to R2
         env:
+          AWS_REQUEST_CHECKSUM_CALCULATION: when_required
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
           AWS_DEFAULT_REGION: auto
@@ -135,7 +138,11 @@ jobs:
         run: |
           set -Eeuo pipefail
           endpoint="https://${R2_ACCOUNT_ID}.r2.cloudflarestorage.com"
-          aws s3 sync apt-repo/ "s3://${R2_BUCKET_NAME}/" --endpoint-url "$endpoint"
+          # Use an explicit content type for extensionless APT metadata on R2.
+          options=(--endpoint-url "$endpoint" --no-guess-mime-type --content-type application/octet-stream --no-progress)
+          aws s3 sync apt-repo/ "s3://${R2_BUCKET_NAME}/" "${options[@]}" --exclude 'dists/*'
+          aws s3 sync apt-repo/dists/ "s3://${R2_BUCKET_NAME}/dists/" "${options[@]}" --exclude '*/InRelease'
+          aws s3 cp apt-repo/dists/trixie/InRelease "s3://${R2_BUCKET_NAME}/dists/trixie/InRelease" "${options[@]}"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
