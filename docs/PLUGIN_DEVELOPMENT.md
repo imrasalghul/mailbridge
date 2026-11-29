@@ -187,12 +187,12 @@ npm run plugins -- test retired-alias
 npm run plugins -- enable retired-alias
 ```
 
-Debian also ships this guide at `/usr/share/doc/mailbridge/docs/PLUGIN_DEVELOPMENT.md`. The packaged CLI reads system paths with `--system`. Run changes to the root-owned registry as the administrator. Run process-mode health as the service user, even for a disabled plugin. For example, install, test and activate a published release with the packaged Node executable.
+The Debian and Ubuntu packages also ship this guide at `/usr/share/doc/mailbridge/docs/PLUGIN_DEVELOPMENT.md`. The packaged `mailbridge plugins` command uses the system configuration. Run changes to the root-owned registry as the administrator. Run process-mode health as the service user, even for a disabled plugin. For example, install, test and activate a published release with the installed executable.
 
 ```sh
-sudo /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/plugins.js --system install @your-scope/mailbridge-retired-alias@1.0.0
-sudo -u mailbridge -- /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/plugins.js --system test retired-alias
-sudo /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/plugins.js --system enable retired-alias
+sudo mailbridge plugins install @your-scope/mailbridge-retired-alias@1.0.0
+sudo -u mailbridge -- mailbridge plugins test retired-alias
+sudo mailbridge plugins enable retired-alias
 ```
 
 The CLI verifies a managed release before running its health handler in either profile. A passed probe confirms only what the handler checked. Use synthetic mail in a staging service to verify delivery, rejection and retry behavior.

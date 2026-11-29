@@ -91,12 +91,12 @@ npm run plugins -- test your-plugin-id
 npm run plugins -- enable your-plugin-id
 ```
 
-On Debian, use the packaged Node and CLI with `--system`. The installer and registry changes require administrator permissions. Run a process-mode probe as the `mailbridge` service user. This also works while the plugin is disabled.
+On Debian and Ubuntu, the `mailbridge plugins` command reads the system configuration. The installer and registry changes require administrator permissions. Run a process-mode probe as the `mailbridge` service user. This also works while the plugin is disabled.
 
 ```bash
-sudo /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/plugins.js --system install your-plugin-package@1.2.3
-sudo -u mailbridge -- /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/plugins.js --system test your-plugin-id
-sudo /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/plugins.js --system enable your-plugin-id
+sudo mailbridge plugins install your-plugin-package@1.2.3
+sudo -u mailbridge -- mailbridge plugins test your-plugin-id
+sudo mailbridge plugins enable your-plugin-id
 ```
 
 The CLI refuses process-mode probes as Unix root. A probe runs the package's own optional `health` handler with an empty payload. It checks the managed release against its integrity inventory in both profiles. Installation disables npm lifecycle scripts, records the full dependency lock and starts a new CLI installation disabled.
@@ -173,11 +173,13 @@ sudo apt-get install mailbridge
 Run setup, review the generated settings and start the service.
 
 ```bash
-sudo mailbridge-setup
+sudo mailbridge setup
 sudoedit /etc/mailbridge/mailbridge.env
 sudo systemctl enable --now mailbridge
 sudo systemctl status mailbridge
 ```
+
+Run `mailbridge --help` to see all packaged commands. The executable accepts `start`, `setup`, `queue`, and `plugins`, with or without `run` before the command. Running `mailbridge` by itself starts the service. The existing `mailbridge-setup` command also opens guided setup.
 
 Setup writes system configuration under `/etc/mailbridge` and stores queue data in `/var/lib/mailbridge`. Follow its printed Wrangler commands to upload the Worker secrets and deploy the Worker. Keep the R2 decryption private key on the Mailbridge host.
 
@@ -207,7 +209,7 @@ With `MAILBRIDGE_KEEP_FAILED=true`, the modern default, two places can hold mail
 - **R2** holds rejected inbound mail under `failed/`, still encrypted. Inspect the `failedStatus` and `failedAt` metadata, then replay the message after correcting the cause. A second rejection leaves the object under `failed/`. With this setting disabled, the Worker deletes rejected mail.
 - **The local queue** parks items that reach `QUEUE_MAX_ATTEMPTS` and retries them after newer mail at `QUEUE_PARKED_RETRY_MINUTES` intervals (default 60). Items parked after a permanent failure wait for manual action. `list` shows queue metadata. Use `retry ID` or `retry --all` to requeue parked mail with a fresh attempt count, or `delete ID --yes` to remove an item.
 
-Use the command for your installation. The Debian package bundles Node and npm privately under `/opt/mailbridge/node`. Run its queue CLI as the service account to preserve queue file ownership.
+Use the command for your installation. On Debian and Ubuntu, `mailbridge run queue` and `mailbridge queue` both list the local queue. Queue commands invoked as root run as the `mailbridge` service account to preserve file ownership.
 
 ```bash
 # From a checkout
@@ -216,8 +218,8 @@ npm run queue -- list
 # In the running Compose container
 docker exec mail-bridge npm run queue -- list
 
-# On Debian
-sudo -u mailbridge -- /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/queue.js --system list
+# On Debian or Ubuntu
+sudo -u mailbridge -- mailbridge queue list
 ```
 
 ### Re-sending after a long outage

@@ -33,8 +33,8 @@ function resolvePaths({ system, cwd, env }) {
   const activeEnv = { ...(contents === undefined ? {} : parse(contents)), ...env };
   if (getCompatibility(activeEnv).strictFileReads && contents !== undefined) readOptionalFile(envPath);
   return {
-    dataDir: path.resolve(activeEnv.DATA_DIR || path.join(APP_DIR, 'data')),
-    secretsDbPath: path.resolve(activeEnv.SECRETS_DB_PATH || path.join(APP_DIR, 'secrets', 'secrets.db'))
+    dataDir: path.resolve(activeEnv.DATA_DIR || (system ? '/var/lib/mailbridge' : path.join(APP_DIR, 'data'))),
+    secretsDbPath: path.resolve(activeEnv.SECRETS_DB_PATH || (system ? '/var/lib/mailbridge/secrets.db' : path.join(APP_DIR, 'secrets', 'secrets.db')))
   };
 }
 

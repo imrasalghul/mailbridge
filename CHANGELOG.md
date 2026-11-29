@@ -6,6 +6,8 @@ Thank you to first-time contributor [@meceware](https://github.com/meceware) for
 
 ### Packaging
 
+- The installed `mailbridge` executable exposes `setup`, `start`, `queue`, and `plugins`. Each also accepts the `mailbridge run` form. Running `mailbridge run queue` lists the local queue.
+
 - Mailbridge builds and tests native amd64 packages on Debian 13, Ubuntu 24.04 LTS and Ubuntu 26.04 LTS. Each release has its own signed APT index.
 
 ### Fixes

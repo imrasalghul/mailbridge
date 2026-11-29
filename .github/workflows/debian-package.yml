@@ -67,6 +67,8 @@ jobs:
             db.close((error) => assert.ifError(error));
           });
           JS
+      - name: Verify packaged CLI commands and arguments
+        run: /opt/mailbridge/node/bin/node packaging/debian/check-installed-cli.cjs
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mailbridge-${{ matrix.codename }}-amd64
