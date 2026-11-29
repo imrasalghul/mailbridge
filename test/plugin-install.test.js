@@ -22,7 +22,7 @@ function fixture(t, options = {}) {
   return { root, manager: createPluginManager({ pluginDirectory: root, strict: true, ...options }) };
 }
 
-function fakeNpm({ id = 'scanner', missingIntegrity = false, fail = false } = {}) {
+function fakeNpm({ id = 'scanner', config = {}, secrets = {}, missingIntegrity = false, fail = false } = {}) {
   return ({ cwd, specifier, args }) => {
     assert.ok(args.includes('--ignore-scripts'));
     assert.ok(args.includes('--no-bin-links'));
@@ -32,7 +32,7 @@ function fakeNpm({ id = 'scanner', missingIntegrity = false, fail = false } = {}
     const packagePath = path.join(cwd, 'node_modules', name);
     fs.mkdirSync(path.join(packagePath, 'node_modules', 'nested'), { recursive: true });
     fs.writeFileSync(path.join(packagePath, 'package.json'), JSON.stringify({ name, version }));
-    fs.writeFileSync(path.join(packagePath, 'mailbridge-plugin.json'), JSON.stringify({ apiVersion: 1, id, version, type: 'scanner', failurePolicy: 'fail-closed', entrypoint: 'index.js', config: {}, secrets: {}, capabilities: ['headers'] }));
+    fs.writeFileSync(path.join(packagePath, 'mailbridge-plugin.json'), JSON.stringify({ apiVersion: 1, id, version, type: 'scanner', failurePolicy: 'fail-closed', entrypoint: 'index.js', config, secrets, capabilities: ['headers'] }));
     fs.writeFileSync(path.join(packagePath, 'index.js'), "const r=require('node:readline').createInterface({input:process.stdin});r.once('line',l=>{const q=JSON.parse(l);process.stdout.write(JSON.stringify({apiVersion:1,requestId:q.requestId,ok:true,result:{healthy:true}})+'\\n');r.close()})");
     fs.writeFileSync(path.join(packagePath, 'node_modules', 'nested', 'index.js'), `module.exports = '${version}';`);
     fs.writeFileSync(path.join(packagePath, 'node_modules', 'nested', 'package.json'), JSON.stringify({ name: 'nested', version: '2.0.0' }));
@@ -238,6 +238,142 @@ test('strict empty installations need no registry and normalized secret collisio
   assert.throws(() => manager.discover({ type: 'scanner' }), /namespace/i);
 });
 
+test('install and upgrade validate every expanded key, including those of disabled plugins', t => {
+  for (const strict of [true, false]) {
+    const { manager } = fixture(t, { strict });
+    manager.install('first@1.0.0', { npmRunner: fakeNpm({ id: 'scan-engine', secrets: ['Token'] }) });
+    const collision = fakeNpm({ id: 'scan', config: ['ENGINE_token'] });
+    assert.throws(() => manager.install('second@1.0.0', { npmRunner: collision }), /namespace collision.*scan.*rename|namespace collision.*distinct/i);
+    assert.deepEqual(Object.keys(manager.loadLockfile().plugins), ['scan-engine']);
+    manager.install('second@1.0.0', { npmRunner: fakeNpm({ id: 'scan', config: ['ENGINE_retries'] }), enabled: true });
+    let preflightCalled = false;
+    assert.throws(() => manager.upgrade('second@2.0.0', { npmRunner: collision, validateManifest() { preflightCalled = true; } }), /namespace collision/i);
+    assert.equal(preflightCalled, false);
+    assert.equal(manager.find('scan').manifest.version, '1.0.0');
+  }
+});
+
+test('rollback refuses a newly claimed previous-version key and leaves the current version selected', t => {
+  const { manager } = fixture(t);
+  manager.install('first@1.0.0', { npmRunner: fakeNpm({ id: 'scan', config: ['ENGINE_TOKEN'] }), enabled: true });
+  manager.upgrade('first@2.0.0', { npmRunner: fakeNpm({ id: 'scan', config: ['THRESHOLD'] }) });
+  manager.install('second@1.0.0', { npmRunner: fakeNpm({ id: 'scan-engine', secrets: ['TOKEN'] }) });
+  assert.throws(() => manager.rollback('scan'), /namespace collision/i);
+  assert.equal(manager.find('scan').manifest.version, '2.0.0');
+  manager.remove('scan-engine');
+  assert.deepEqual(manager.rollback('scan'), { id: 'scan', version: '1.0.0' });
+});
+
+test('pre-existing expanded key conflicts block every owner at runtime and remain removable', t => {
+  const { root, manager } = fixture(t);
+  manager.install('first@1.0.0', { npmRunner: fakeNpm({ id: 'scan', config: ['ENGINE_TOKEN'] }), enabled: true });
+  const firstRecord = manager.loadLockfile().plugins.scan;
+  manager.remove('scan');
+  manager.install('second@1.0.0', { npmRunner: fakeNpm({ id: 'scan-engine', secrets: ['token'] }) });
+  manager.install('third@1.0.0', { npmRunner: fakeNpm({ id: 'another' }), enabled: true });
+  const registry = manager.loadLockfile();
+  registry.plugins.scan = firstRecord;
+  fs.writeFileSync(manager.lockfilePath, JSON.stringify(registry));
+  for (const strict of [true, false]) {
+    const active = createPluginManager({ pluginDirectory: root, strict });
+    const statuses = active.status({ activeOnly: true });
+    for (const id of ['scan', 'scan-engine']) assert.match(statuses.find(entry => entry.id === id).error, /namespace collision/i);
+    assert.throws(() => active.find('scan'), /namespace collision/i);
+    assert.throws(() => active.enable('scan-engine'), /namespace collision/i);
+    assert.equal(active.find('another').manifest.id, 'another');
+  }
+  manager.remove('scan-engine');
+  assert.equal(manager.find('scan').manifest.id, 'scan');
+});
+
+test('enable preflights the selected manifest inside the registry lock and preserves the disabled state on failure', t => {
+  const { manager } = fixture(t);
+  manager.install('first@1.0.0', { npmRunner: fakeNpm() });
+  assert.throws(() => manager.enable('scanner', { validateManifest(manifest) {
+    assert.equal(manifest.id, 'scanner');
+    assert.throws(() => manager.remove('scanner'), /holds the registry lock/);
+    throw new Error('Missing required credential');
+  } }), /required credential/);
+  assert.equal(manager.loadLockfile().plugins.scanner.enabled, false);
+});
+
+test('setup enables the exact verified npm releases together after saving their settings under lock', t => {
+  const { root, manager } = fixture(t, { strict: false });
+  const first = manager.install('first@1.0.0', { npmRunner: fakeNpm({ id: 'first' }) });
+  const second = manager.install('second@1.0.0', { npmRunner: fakeNpm({ id: 'second' }) });
+  const selections = [first, second].map(({ manifest, npmRelease, releaseDirectory }) => {
+    assert.equal(path.join(root, npmRelease), releaseDirectory);
+    return { id: manifest.id, npmRelease };
+  });
+  assert.deepEqual(manager.status({ verifyManaged: true }).map(({ id, npmRelease }) => ({ id, npmRelease })), selections);
+  const calls = [];
+  manager.enableConfigured(selections, {
+    validateManifest(manifest) { calls.push(manifest.id); },
+    beforeEnable() {
+      assert.ok(manager.status().every(entry => !entry.enabled));
+      assert.throws(() => manager.remove('first'), /holds the registry lock/);
+      calls.push('save');
+    }
+  });
+  assert.deepEqual(calls, ['first', 'second', 'save']);
+  assert.ok(manager.status().every(entry => entry.enabled));
+});
+
+test('setup aborts every activation when a release changed or saving settings failed', t => {
+  const { manager } = fixture(t);
+  const first = manager.install('first@1.0.0', { npmRunner: fakeNpm({ id: 'first' }) });
+  const second = manager.install('second@1.0.0', { npmRunner: fakeNpm({ id: 'second' }) });
+  const selections = [{ id: 'first', npmRelease: first.npmRelease }, { id: 'second', npmRelease: second.npmRelease }];
+  assert.throws(() => manager.enableConfigured(selections, { beforeEnable() { throw new Error('save failed'); } }), /save failed/);
+  manager.upgrade('second@2.0.0', { npmRunner: fakeNpm({ id: 'second' }) });
+  assert.throws(() => manager.enableConfigured(selections, { beforeEnable() { assert.fail('settings must not be written'); } }), /release changed|selected release/i);
+  assert.ok(manager.status().every(entry => !entry.enabled));
+});
+
+test('strict setup bootstraps an empty registry without replacing intervening installations', t => {
+  const { manager } = fixture(t);
+  manager.enableConfigured([], { beforeEnable() {
+    assert.throws(() => manager.install('first@1.0.0', { npmRunner: fakeNpm() }), /holds the registry lock/);
+  } });
+  assert.ok(fs.existsSync(manager.lockfilePath));
+  manager.install('first@1.0.0', { npmRunner: fakeNpm() });
+  manager.enableConfigured([]);
+  assert.deepEqual(Object.keys(manager.loadLockfile().plugins), ['scanner']);
+});
+
+test('both profiles reject manifest fields that claim host protocol and control keys', t => {
+  for (const strict of [true, false]) {
+    const { manager } = fixture(t, { strict });
+    for (const [id, fields] of [['docker', { config: ['Network'] }], ['api', { secrets: ['version'] }], ['wait', { secrets: ['timeout_MS'] }], ['config', { config: ['file'] }]]) {
+      assert.throws(() => manager.install('example@1.0.0', { npmRunner: fakeNpm({ id, ...fields }) }), /reserved host/i);
+    }
+    assert.deepEqual(manager.loadLockfile().plugins, {});
+  }
+});
+
+test('active-only checks authenticate the disabled manifest without reading its payload', t => {
+  const { manager } = fixture(t);
+  const disabled = manager.install('first@1.0.0', { npmRunner: fakeNpm({ id: 'scan-engine', secrets: ['TOKEN'] }) });
+  manager.install('second@1.0.0', { npmRunner: fakeNpm({ id: 'scan', config: ['ENGINE_MODE'] }), enabled: true });
+  manager.install('third@1.0.0', { npmRunner: fakeNpm({ id: 'independent' }), enabled: true });
+  const originalOpen = fs.openSync;
+  let disabledPayloadReads = 0;
+  t.mock.method(fs, 'openSync', (filename, ...options) => {
+    if (filename === path.join(disabled.directory, 'index.js')) disabledPayloadReads++;
+    return originalOpen(filename, ...options);
+  });
+  assert.ok(manager.status({ activeOnly: true }).every(entry => !entry.error));
+  assert.equal(disabledPayloadReads, 0);
+  const filename = path.join(disabled.directory, 'mailbridge-plugin.json');
+  fs.chmodSync(filename, 0o600);
+  fs.appendFileSync(filename, ' ');
+  const status = manager.status({ activeOnly: true });
+  assert.match(status.find(entry => entry.id === 'scan-engine').error, /integrity/i);
+  assert.match(status.find(entry => entry.id === 'scan').error, /namespace/i);
+  assert.equal(status.find(entry => entry.id === 'independent').error, undefined);
+  assert.equal(disabledPayloadReads, 0);
+});
+
 test('strict discovery detects a deleted registry when immutable releases still exist', t => {
   const { manager } = fixture(t);
   manager.install('example-scanner@1.0.0', { npmRunner: fakeNpm(), enabled: true });
@@ -367,6 +503,8 @@ test('upgrading an old lock installation can roll back to its verified original 
   manager.rollback('scanner');
   const restored = manager.find('scanner');
   assert.equal(restored.manifest.version, '0.9.0');
+  assert.equal(manager.status({ verifyManaged: true })[0].npmRelease, undefined);
+  assert.throws(() => manager.enableConfigured([{ id: 'scanner', npmRelease: manager.loadLockfile().plugins.scanner.release }]), /selected release|npm release/i);
   assert.equal(fs.readFileSync(path.join(restored.directory, 'index.js'), 'utf8'), '// original release');
 });
 

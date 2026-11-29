@@ -130,6 +130,27 @@ test('disabling one legacy loose plugin keeps other previously active plugins en
   assert.deepEqual(manager.discover().map(plugin => plugin.manifest.id), ['second']);
 });
 
+test('legacy loose namespace conflicts survive registry creation until an owner is removed', t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mailbridge-loose-fields-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  for (const [id, directory, config, secrets] of [
+    ['scan', 'short-plugin', ['ENGINE_TOKEN'], []],
+    ['scan_engine', 'long-plugin', [], ['token']],
+    ['independent', 'third-plugin', [], []]
+  ]) {
+    const installed = path.join(root, directory);
+    fs.mkdirSync(installed);
+    fs.writeFileSync(path.join(installed, 'mailbridge-plugin.json'), JSON.stringify({ apiVersion: 1, id, version: '1.0.0', type: 'scanner', failurePolicy: 'fail-closed', entrypoint: 'index.js', config, secrets }));
+  }
+  const manager = createPluginManager({ pluginDirectory: root });
+  assert.deepEqual(manager.discover().map(plugin => plugin.manifest.id), ['independent']);
+  manager.disable('independent');
+  assert.deepEqual(manager.discover(), []);
+  assert.throws(() => manager.enable('scan'), /namespace/i);
+  manager.remove('scan_engine');
+  assert.equal(manager.find('scan').manifest.id, 'scan');
+});
+
 test('plugin removal keeps the non-secret lockfile readable by the runtime user', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mailbridge-remove-test-'));
   const pluginDirectory = path.join(root, 'remove-me');
