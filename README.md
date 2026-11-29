@@ -37,7 +37,7 @@ trusted CIDR-restricted SMTP client
 - Audit-only SQLite event database
 - Optional in-container Cloudflare Tunnel
 - Interactive configuration generator
-- Explicit, exact-version plugin system for scanners and outbound providers
+- Exact-version plugins for inbound scanning, message transformation and outbound delivery
 
 ## Quick Start
 
@@ -57,17 +57,13 @@ npm run setup
 
 The assistant creates `.env`, `wrangler.toml`, runtime directories, independent webhook secrets, the local queue master key, and the RSA keypair used for encrypted R2 handoff. It asks before overwriting existing configuration. Reruns retain existing secrets, keypairs, provider selection, and plugin settings. Restore a missing queue master key from backup before running setup when queued mail exists; generating a replacement cannot decrypt that mail. Secret values are not printed in setup's deployment instructions.
 
-Cloudflare Email Service is built in. Other providers and optional scanners require separately published plugins. Supply an existing, trusted package with an exact version; setup does not assume named example packages are available on npm. Unversioned packages, `latest`, and version ranges are rejected. Plugins run in supervised child processes. Modern mode supplies only declared settings and namespaced secrets; legacy mode preserves the older global-secret fallback for existing plugins.
+Cloudflare Email Service is built in. For another outbound provider or an optional inbound plugin, choose a trusted npm package and supply its exact version. Setup prompts for the settings declared in its manifest and checks them before enabling the selected plugin.
 
-Mailbridge discovers plugins from `MAILBRIDGE_PLUGIN_DIR` using `mailbridge-plugin.json`. A plugin declares one of three types:
+- A **provider** receives the SMTP envelope and base64 message in a `deliver` request.
+- A **scanner** receives a `scan` request for each stage it supports. The available capabilities are `reputation` and `classification`.
+- **Middleware** receives a `transform` request just before inbound delivery. It can change the envelope, replace the message or reject it.
 
-- `provider`: receives `deliver` with the SMTP envelope and base64 RFC822 message.
-- `scanner`: receives `scan`; capabilities such as `reputation` and `classification` determine when it runs.
-- `middleware`: receives `transform` and may return a modified RFC822 message/envelope or reject delivery. This supports header editing, attachment removal, text inspection, redaction, and similar processing.
-
-Middleware runs deterministically by manifest `priority`, then plugin ID. Plugins communicate over JSON Lines API version 1; the administration command can invoke an optional `health` operation. Configuration is namespaced in `MAILBRIDGE_PLUGIN_CONFIG_FILE`; secrets use `MAILBRIDGE_PLUGIN_<PLUGIN_ID>_<SECRET_NAME>` (uppercase plugin ID, with hyphens replaced by underscores). Protected Mailbridge encryption and webhook secrets cannot be requested by a plugin. The setup assistant accepts exact-version community packages and prompts from manifest configuration/secret schemas.
-
-See [Plugin Development](docs/PLUGIN_DEVELOPMENT.md) for the complete manifest, protocol, and middleware contracts.
+Mailbridge starts a fresh process for each request. To build a plugin, try the runnable middleware example, then follow the wire examples for the type you need. [Plugin development guide](docs/PLUGIN_DEVELOPMENT.md)
 
 Then run the Cloudflare commands printed by the assistant and start Mailbridge:
 
@@ -95,7 +91,7 @@ Compatibility concerns configuration and plugin interfaces. Both profiles keep t
 
 | Setting | Existing environment / `legacy` | Fresh setup / `modern` |
 | --- | --- | --- |
-| `MAILBRIDGE_PLUGIN_STRICT` | `false`: existing discovery, response conventions, global-secret fallback | `true`: explicit enabled registry, installed-file verification, typed configuration/responses, namespaced secrets |
+| `MAILBRIDGE_PLUGIN_STRICT` | `false`: existing discovery, response conventions, fallback for eligible unscoped secrets | `true`: explicit enabled registry, installed-file verification, typed configuration/responses, namespaced secrets |
 | `MAILBRIDGE_DELIVERY_RECEIPTS` | `false`: repeated handoffs remain separate deliveries | `true`: durable deduplication and delivery-ID checks |
 | `MAILBRIDGE_HTTP_ALLOW_REDIRECTS` | `true`: preserve redirect-based routes | `false`: require the final backend/Worker URL |
 | `MAILBRIDGE_HTTP_TIMEOUT_MS` | No additional Worker handoff timeout | `120000` ms; `0` disables it |
@@ -112,37 +108,49 @@ Restart Mailbridge after environment changes. Worker settings are separate: setu
 
 ## Managing plugins
 
-Run administration on the host owning the plugin files. Docker Compose mounts plugins read-only in the service; setup and these commands map `/app/data` paths back to the host's `data` directory.
+From a checkout, run these commands on the host that owns the plugin files. The standard Compose service mounts the plugin tree read-only. The CLI maps its `/app/data` paths back to the checkout's `data` directory. Substitute the published package name and manifest ID.
 
 ```bash
-npm run plugins -- list
 npm run plugins -- install your-plugin-package@1.2.3
-# Configure settings and namespaced secrets before enabling.
+npm run plugins -- list
+# Set the plugin's configuration and namespaced secrets, then probe it as an unprivileged user.
 npm run plugins -- test your-plugin-id
 npm run plugins -- enable your-plugin-id
-npm run plugins -- disable your-plugin-id
-npm run plugins -- upgrade your-plugin-package@1.2.4
-npm run plugins -- rollback your-plugin-id
-npm run plugins -- remove your-plugin-id
 ```
 
-These package names are placeholders. On Debian, use `sudo /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/plugins.js --system COMMAND ...`. `test` invokes `health` with an empty payload and does not send mail; plugins without that optional operation cannot pass the probe.
+On Debian, use the packaged Node and CLI with `--system`. The installer and registry changes require administrator permissions. Run a process-mode probe as the `mailbridge` service user. This also works while the plugin is disabled.
 
-Installation disables npm lifecycle scripts, saves the complete dependency lock, and validates package/manifest versions and file hashes. New CLI installations start disabled; setup enables plugins explicitly selected and configured there. Upgrades stage an immutable release before atomically switching the registry. Failed activation leaves the previous release selected; rollback needs no download. Retired releases remain for rollback and running children; removal unregisters a plugin without deleting those files. If an interrupted operation leaves a `.operation` lock, remove it only after confirming its recorded process is no longer running.
+```bash
+sudo /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/plugins.js --system install your-plugin-package@1.2.3
+sudo -u mailbridge -- /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/plugins.js --system test your-plugin-id
+sudo /opt/mailbridge/node/bin/node /opt/mailbridge/app/scripts/plugins.js --system enable your-plugin-id
+```
 
-In strict mode, missing or invalid enabled plugins temporarily stop affected processing instead of being skipped. Valid plugins retain their declared `fail-open` or `fail-closed` execution policy. Responses require boolean `ok`, object `result` on success, string `error` on failure, and the operation's documented result types. Middleware must return `action: "continue"` or `action: "reject"`.
+The CLI refuses process-mode probes as Unix root. A probe runs the package's own optional `health` handler with an empty payload. It checks the managed release against its integrity inventory in both profiles. Installation disables npm lifecycle scripts, records the full dependency lock and starts a new CLI installation disabled.
 
-Modern defaults allow four active processes, 100 waiting requests, a 15-second wait deadline, and a 128 MiB V8 old-space limit per child. Legacy leaves concurrency and heap limits disabled unless configured. Both retain the 15-second execution timeout. Overrides are `MAILBRIDGE_PLUGIN_MAX_CONCURRENT`, `MAILBRIDGE_PLUGIN_MAX_PENDING`, `MAILBRIDGE_PLUGIN_WAIT_TIMEOUT_MS`, `MAILBRIDGE_PLUGIN_MEMORY_MB`, and `MAILBRIDGE_PLUGIN_TIMEOUT_MS`. Limit failures follow the plugin's failure policy; a fail-closed failure remains retryable. The heap limit is not a total OS memory limit.
+Store non-secret settings under the plugin ID in `MAILBRIDGE_PLUGIN_CONFIG_FILE`. For secrets, set `MAILBRIDGE_PLUGIN_<PLUGIN_ID>_<FIELD>`. Uppercase the ID, replace its hyphens with underscores, and keep the field's declared spelling. Each config and secret field needs a distinct environment key across installed plugins, including disabled ones. Key collisions are checked case-insensitively. Host controls and protected host credentials are reserved.
 
-`GET /health` preserves the legacy response. Strict mode also returns HTTP 503 for unavailable enabled plugin files or required settings. Authenticated `GET /api/plugins/status`, using inbound `X-Webhook-Secret`, reports enabled versions, availability, active/pending counts, and execution failure codes without returning secrets or mail contents.
+Use `upgrade PACKAGE@VERSION` to stage a new release. Upgrade and `rollback ID` preserve the current enabled flag and validate the candidate before switching. Rollback uses the previous installed release. Use `disable ID` to stop invoking a plugin and `remove ID` to unregister it. Retired releases stay available to running children. After a crash, verify the PID in the registry's `.operation` file has stopped before clearing a stale lock.
+
+In strict mode, an invalid enabled plugin temporarily stops affected processing. Inbound scanner and middleware execution follows the manifest's `fail-open` or `fail-closed` policy. Providers report temporary or permanent delivery failures. Successful responses need a boolean `ok` and an object `result` with the fields for the operation.
+
+| Execution setting | Strict default | Legacy default |
+| --- | --- | --- |
+| `MAILBRIDGE_PLUGIN_MAX_CONCURRENT` | 4 active | 0 (unlimited) |
+| `MAILBRIDGE_PLUGIN_MAX_PENDING` | 100 waiting | 100 when concurrency is limited |
+| `MAILBRIDGE_PLUGIN_WAIT_TIMEOUT_MS` | 15000 | 15000 when queued |
+| `MAILBRIDGE_PLUGIN_TIMEOUT_MS` | 15000 per request | 15000 per request |
+| `MAILBRIDGE_PLUGIN_MEMORY_MB` | 128 MiB V8 old space | 0 (Node default) |
+
+In strict mode, `GET /health` uses a readiness snapshot refreshed at startup and every 30 seconds. It returns HTTP 503 when a required plugin is unavailable. The authenticated `GET /health?scope=inbound` used by the Worker's recovery sweep checks inbound readiness independently of outbound providers. Authenticated `GET /api/plugins/status` refreshes readiness and reports versions, state, execution counts and recent failure codes. Both authenticated routes use the inbound `X-Webhook-Secret`.
 
 ### Optional process isolation
 
-Default `MAILBRIDGE_PLUGIN_SANDBOX=process` runs trusted plugins with the Mailbridge OS account's permissions. Child processes and restricted environments are not filesystem/network sandboxes. On Windows, descendants cannot always be terminated after their parent has already exited; use Docker isolation when process containment is required. On normal service shutdown, Mailbridge cancels pending plugin work and waits for active plugin cleanup before exiting.
+Default `MAILBRIDGE_PLUGIN_SANDBOX=process` runs each plugin with the service account's filesystem and network permissions. The V8 old-space setting limits one portion of memory. On Windows, descendants can outlive their parent. Mailbridge cancels pending work and waits for active plugin cleanup on shutdown.
 
-On a host with a local Docker engine accessible to Mailbridge, `MAILBRIDGE_PLUGIN_SANDBOX=docker` runs each invocation in a disposable container. Only the plugin release is mounted read-only; keys, mail queues, and the Docker socket are not mounted. Containers use an unprivileged user, dropped capabilities, a read-only root, bounded CPU/memory/process counts, temporary storage, and disabled Docker log persistence. Cleanup removes the named container; Docker failure never silently falls back to process mode.
+Set `MAILBRIDGE_PLUGIN_SANDBOX=docker` on a host with a Docker CLI and an accessible local engine to run every invocation in a disposable container. The runner mounts the release read-only, runs as UID and GID 65534, drops capabilities and limits CPU, memory and process count. Pre-pull the digest-pinned Node image from the Mailbridge Dockerfile, or set `MAILBRIDGE_PLUGIN_DOCKER_IMAGE` to another pre-pulled, digest-pinned image. A Docker failure ends the invocation.
 
-Pre-pull the digest-pinned Node image from the Mailbridge Dockerfile before enabling Docker execution (`--pull=never` is used). `MAILBRIDGE_PLUGIN_DOCKER_IMAGE` accepts only digest-pinned images. Networking defaults to `MAILBRIDGE_PLUGIN_DOCKER_NETWORK=none`; provider plugins need an explicitly configured network such as `bridge`. Host/container network sharing is rejected. Docker execution is optional on both profiles because an engine is not available to every backend installation.
+Networking defaults to `MAILBRIDGE_PLUGIN_DOCKER_NETWORK=none`. Providers that call an external API need an explicitly selected network with suitable egress. The network setting applies to every plugin. Host and container network sharing are rejected. For fixtures, upgrade and recovery steps, see the [plugin development guide](docs/PLUGIN_DEVELOPMENT.md).
 
 ## Debian, Ubuntu, and Proxmox Mail Gateway
 

@@ -280,7 +280,7 @@ test('npm installation uses bundled Windows npm and refuses an implicit PATH fal
   assert.throws(() => runNpm({ cwd: '/temporary/plugin', args: ['install'], execPath: '/opt/mailbridge/node/bin/node', platform: 'linux', env: {}, existsSync: () => false, spawnSync() { assert.fail('must not use system npm'); } }), /npm.*unavailable|bundled npm|npm executable/i);
 });
 
-test('newly disabled releases can be tested through the CLI without activating them', async t => {
+test('newly disabled releases can be tested through the CLI without activating them', { skip: process.getuid?.() === 0 || process.geteuid?.() === 0 }, async t => {
   const { root, manager } = fixture(t);
   manager.install('example-scanner@1.0.0', { npmRunner: fakeNpm() });
   const { run } = require('../scripts/plugins');
@@ -288,6 +288,55 @@ test('newly disabled releases can be tested through the CLI without activating t
   await run(['test', 'scanner'], { cwd: root, env: { MAILBRIDGE_BEHAVIOR_PROFILE: 'modern', MAILBRIDGE_PLUGIN_DIR: root, MAILBRIDGE_PLUGIN_LOCKFILE: manager.lockfilePath }, output: { write(value) { transcript += value; } } });
   assert.match(transcript, /health check passed/);
   assert.equal(manager.status()[0].enabled, false);
+});
+
+test('CLI refuses process health checks as root and uses the configured Docker runner for disabled candidates', { skip: !process.geteuid }, async t => {
+  const { run } = require('../scripts/plugins');
+  const { root, manager } = fixture(t);
+  manager.install('example-scanner@1.0.0', { npmRunner: fakeNpm() });
+  const env = { MAILBRIDGE_PLUGIN_DIR: root, MAILBRIDGE_PLUGIN_LOCKFILE: manager.lockfilePath };
+  const options = { cwd: root, env, output: { write() {} } };
+  t.mock.method(process, 'geteuid', () => 0);
+  for (const profile of ['legacy', 'modern']) {
+    env.MAILBRIDGE_BEHAVIOR_PROFILE = profile;
+    await assert.rejects(run(['test', 'scanner'], options), /root.*service account/i);
+  }
+
+  // Provide a local Docker stand-in. Never contact a daemon or execute the package.
+  const docker = path.join(root, 'docker');
+  fs.writeFileSync(docker, `#!${process.execPath}
+const fs = require('node:fs');
+const request = JSON.parse(fs.readFileSync(0, 'utf8'));
+if (!process.argv.includes('--user=65534:65534') || request.operation !== 'health') process.exit(1);
+process.stdout.write(JSON.stringify({ requestId: request.requestId, ok: true, result: {} }) + '\\n');
+`, { mode: 0o755 });
+  const originalPath = process.env.PATH;
+  t.after(() => { process.env.PATH = originalPath; });
+  process.env.PATH = root;
+  env.MAILBRIDGE_PLUGIN_SANDBOX = 'docker';
+  assert.equal((await run(['test', 'scanner'], options)).healthy, true);
+  assert.equal(manager.status()[0].enabled, false);
+});
+
+test('CLI health verifies a managed legacy release before running the child', async t => {
+  const { run } = require('../scripts/plugins');
+  const { root, manager } = fixture(t);
+  const installed = manager.install('example-scanner@1.0.0', { npmRunner: fakeNpm() });
+  const nested = path.join(installed.directory, 'node_modules', 'nested', 'index.js');
+  fs.chmodSync(nested, 0o644);
+  fs.appendFileSync(nested, '\n// changed dependency');
+  const env = {
+    MAILBRIDGE_BEHAVIOR_PROFILE: 'legacy',
+    MAILBRIDGE_PLUGIN_DIR: root,
+    MAILBRIDGE_PLUGIN_LOCKFILE: manager.lockfilePath,
+    MAILBRIDGE_PLUGIN_SANDBOX: 'docker'
+  };
+  // Restrict the search path to the fixture so a regression cannot reach a real Docker service.
+  const originalPath = process.env.PATH;
+  t.after(() => { process.env.PATH = originalPath; });
+  process.env.PATH = root;
+  await assert.rejects(run(['test', 'scanner'], { cwd: root, env, output: { write() {} } }), /integrity/i);
+  assert.equal(manager.loadLockfile().plugins.scanner.enabled, false);
 });
 
 test('upgrading an old lock installation can roll back to its verified original snapshot', t => {

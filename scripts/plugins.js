@@ -25,18 +25,18 @@ async function run(argv = process.argv.slice(2), { cwd = process.cwd(), env = pr
   const { pluginStrict: strict } = getCompatibility(activeEnv);
   const hostPath = value => !systemMode && /^\/app\/data(?:\/|$)/.test(value) ? path.join(cwd, 'data', value.slice('/app/data'.length)) : path.resolve(cwd, value);
   const dataDirectory = hostPath(activeEnv.DATA_DIR || (systemMode ? '/var/lib/mailbridge' : path.join(cwd, 'data')));
-  const executor = createPluginExecutor(getPluginExecutionOptions(activeEnv));
+  const executionOptions = getPluginExecutionOptions(activeEnv);
+  if (command === 'test' && executionOptions.sandbox === 'process' &&
+      (process.geteuid?.() === 0 || process.getuid?.() === 0)) {
+    throw new Error('Cannot run a process-mode plugin health check as root. Run it as the Mailbridge service account.');
+  }
+  const executor = createPluginExecutor(executionOptions);
   const manager = createPluginManager({
     pluginDirectory: hostPath(activeEnv.MAILBRIDGE_PLUGIN_DIR || path.join(dataDirectory, 'plugins')),
     lockfilePath: hostPath(activeEnv.MAILBRIDGE_PLUGIN_LOCKFILE || path.join(systemMode ? configRoot : dataDirectory, 'plugins.lock.json')),
     strict, env: activeEnv, executor
   });
   const print = value => output.write(`${JSON.stringify(value)}\n`);
-  const status = id => {
-    const entry = manager.status().find(item => item.id === id);
-    if (!entry || entry.error) throw new Error(entry?.error || 'Plugin is not installed');
-    return entry;
-  };
   const environment = manifest => pluginEnvironment(manifest, { env: activeEnv, strict, config: loadPluginConfig(hostPath(activeEnv.MAILBRIDGE_PLUGIN_CONFIG_FILE || path.join(systemMode ? configRoot : dataDirectory, 'plugins.config.json')), { strict }) });
   if (command === 'list') {
     const rows = manager.status().map(({ id, version, type, enabled, error }) => ({ id, version, type, enabled, ...(error ? { error } : {}) }));
@@ -44,7 +44,8 @@ async function run(argv = process.argv.slice(2), { cwd = process.cwd(), env = pr
     return rows;
   }
   if (command === 'test') {
-    const plugin = status(target);
+    const plugin = manager.status({ verifyManaged: true }).find(entry => entry.id === target);
+    if (!plugin || plugin.error) throw new Error(plugin?.error || 'Plugin is not installed');
     let result;
     const scopedEnvironment = environment(plugin.manifest);
     try { result = await executor.run({ pluginDirectory: plugin.directory, releaseDirectory: plugin.releaseDirectory, manifest: plugin.manifest, operation: 'health', payload: { requestId: crypto.randomUUID(), payload: {} }, strict, ...scopedEnvironment }); }
@@ -53,10 +54,10 @@ async function run(argv = process.argv.slice(2), { cwd = process.cwd(), env = pr
     print({ id: target, message: 'Plugin health check passed' });
     return { id: target, healthy: true };
   }
-  if (command === 'enable') environment(status(target).manifest);
-  const result = command === 'install' || command === 'upgrade'
-    ? manager[command](target, { ...(npmRunner ? { npmRunner } : {}), ...(command === 'upgrade' ? { validateManifest: environment } : {}) })
-    : command === 'rollback' ? manager.rollback(target, { validateManifest: environment }) : manager[command](target);
+  const options = {};
+  if (npmRunner && (command === 'install' || command === 'upgrade')) options.npmRunner = npmRunner;
+  if (['enable', 'upgrade', 'rollback'].includes(command)) options.validateManifest = environment;
+  const result = manager[command](target, options);
   print(result.manifest ? { id: result.manifest.id, version: result.manifest.version, enabled: manager.status().find(item => item.id === result.manifest.id)?.enabled } : result);
   return result;
 }

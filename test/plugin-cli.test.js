@@ -21,6 +21,10 @@ test('plugin CLI lists, disables, and enables an existing legacy plugin without 
   await run(['disable', 'fixture'], options);
   assert.equal(JSON.parse(fs.readFileSync(env.MAILBRIDGE_PLUGIN_LOCKFILE)).plugins.fixture.enabled, false);
   await run(['enable', 'fixture'], options);
+  if (process.getuid?.() === 0 || process.geteuid?.() === 0) {
+    await assert.rejects(run(['test', 'fixture'], options), /root/i);
+    return;
+  }
   await run(['test', 'fixture'], options);
   assert.match(output, /health check passed/i);
   assert.doesNotMatch(output, /synthetic-secret/);
