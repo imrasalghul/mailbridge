@@ -13,7 +13,7 @@ const { pluginEnvironment, pluginEnvironmentKey, loadPluginConfig } = require('.
 const { readOptionalFile, writeFileAtomic } = require('../lib/atomic-files');
 const { getCompatibility, booleanSetting } = require('../lib/compatibility');
 
-const WRANGLER_PACKAGE = 'wrangler@4.151.3';
+const WRANGLER_PACKAGE = `wrangler@${require('../package.json').devDependencies.wrangler}`;
 
 function envValue(value) {
   const text = String(value ?? '');

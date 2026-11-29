@@ -8,6 +8,10 @@ Thank you to first-time contributor [@meceware](https://github.com/meceware) for
 
 - The Worker no longer passes `redirect: "error"` to `fetch` with redirects off (the modern default), which Cloudflare Workers reject: every queue delivery threw a `TypeError` and mail stayed in R2 (#23). It now uses `redirect: "manual"`: a redirect is never followed, so the webhook secret isn't sent elsewhere, and the delivery is retried.
 
+### Dependencies
+
+- Update body-parser to 2.4.0 and follow-redirects to 1.16.3 for their HTTP request and redirect security fixes. Guided setup and Worker builds now use the same pinned Wrangler 4.169.0 release.
+
 ### Delivery recovery
 
 - Re-send stored mail after outages longer than the queue's retries. The Worker resumes its R2 scan across cron runs and only re-queues older `inbound/` objects once the backend confirms delivery receipts are active. Every swept handoff requires a receipt. Fresh modern setup adds the setting and a 30-minute trigger when delivery receipts are on.

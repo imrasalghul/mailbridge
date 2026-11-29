@@ -522,8 +522,11 @@ test('setup manual deployment creates the dead-letter queue with pinned Wrangler
   assert.match(result.wranglerText, /MAILBRIDGE_SWEEP = "true"/);
   assert.match(result.wranglerText, /\[triggers\]\ncrons = \["\*\/30 \* \* \* \*"\]/);
   assert.match(result.wranglerText, /max_retries = 3/);
-  assert.match(transcript, /npx --yes wrangler@4\.151\.3 queues create incoming-mail-dead-letter/);
-  assert.ok(transcript.indexOf('queues create incoming-mail-dead-letter') < transcript.indexOf('wrangler@4.151.3 deploy'));
+  const wranglerVersion = require('../package.json').devDependencies.wrangler;
+  assert.match(wranglerVersion, /^\d+\.\d+\.\d+$/);
+  const command = `npx --yes wrangler@${wranglerVersion}`;
+  assert.ok(transcript.includes(`${command} queues create incoming-mail-dead-letter`));
+  assert.ok(transcript.indexOf('queues create incoming-mail-dead-letter') < transcript.indexOf(`${command} deploy`));
   assert.doesNotMatch(transcript, /--yes wrangler /);
 });
 

@@ -23,11 +23,11 @@
     "sqlite3": "6.0.1"
   },
   "devDependencies": {
-    "wrangler": "4.151.3"
+    "wrangler": "4.169.0"
   },
   "allowScripts": {
     "esbuild@0.28.2": true,
-    "workerd@1.20261019.1": true,
+    "workerd@1.20261127.1": true,
     "sqlite3@6.0.1": true
   }
 }
