@@ -450,7 +450,7 @@ async function sweepStoredMessages(env) {
 async function backendSupportsRecovery(env) {
   if (!env.WEBHOOK_SECRET) return false;
   try {
-    const response = await fetch(new URL("/health", buildBridgeEndpointUrl(env.NODE_APP_URL)), {
+    const response = await fetch(new URL("/health?scope=inbound", buildBridgeEndpointUrl(env.NODE_APP_URL)), {
       redirect: "manual",
       headers: { "X-Webhook-Secret": env.WEBHOOK_SECRET },
       signal: AbortSignal.timeout(10_000),

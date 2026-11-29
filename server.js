@@ -18,6 +18,8 @@ const { createLocalMailTransport } = require('./lib/local-mail-transport');
 const { createPluginManager, createPluginExecutor } = require('./lib/plugin-manager');
 const { getCompatibility, getPluginExecutionOptions } = require('./lib/compatibility');
 const { registerPluginShutdown } = require('./lib/plugin-shutdown');
+const { createPluginInspector } = require('./lib/plugin-inspection');
+const { pluginReadiness, createPluginReadinessMonitor } = require('./lib/plugin-readiness');
 const { pluginEnvironment: resolvePluginEnvironment, loadPluginConfig } = require('./lib/plugin-environment');
 const { formatLog } = require('./lib/log-format');
 const { createQueueCrypto } = require('./lib/queue-crypto');
@@ -68,12 +70,14 @@ const spamcFailOpen = parseBoolean(process.env.SPAMC_FAIL_OPEN, false);
 const configuredUpstreamProvider = String(process.env.RELAY_UPSTREAM_PROVIDER || 'cloudflare').trim().toLowerCase();
 const relayFromFallback = process.env.RELAY_FROM_FALLBACK || process.env.SENDGRID_FROM_FALLBACK || 'postmaster@localhost';
 const pluginExecutor = createPluginExecutor(getPluginExecutionOptions());
-registerPluginShutdown(pluginExecutor);
-const pluginManager = createPluginManager({
+const pluginPaths = {
   pluginDirectory: process.env.MAILBRIDGE_PLUGIN_DIR || path.join(dataDir, 'plugins'),
   lockfilePath: process.env.MAILBRIDGE_PLUGIN_LOCKFILE || path.join(dataDir, 'plugins.lock.json'),
-  strict: compatibility.pluginStrict,
-  executor: pluginExecutor,
+  strict: compatibility.pluginStrict
+};
+const pluginInspector = createPluginInspector(pluginPaths);
+const pluginManager = createPluginManager({
+  ...pluginPaths, executor: pluginExecutor,
   log: (...args) => logVerbose(...args)
 });
 const pluginConfigPath = process.env.MAILBRIDGE_PLUGIN_CONFIG_FILE || path.join(dataDir, 'plugins.config.json');
@@ -86,28 +90,26 @@ function pluginEnvironment(manifest) {
   });
 }
 
-function pluginReadiness() {
-  try {
-    const plugins = pluginManager.discover();
-    for (const { manifest } of plugins) pluginEnvironment(manifest);
-    if (smtpRelayEnabled && configuredUpstreamProvider !== 'cloudflare') {
-      const { manifest } = pluginManager.find(configuredUpstreamProvider);
-      if (manifest.type !== 'provider') return false;
-    }
-    return true;
-  } catch {
-    return false;
+const readiness = createPluginReadinessMonitor(async () => pluginReadiness(await pluginInspector.inspect(), {
+  strict: compatibility.pluginStrict,
+  requiredProvider: smtpRelayEnabled && configuredUpstreamProvider !== 'cloudflare' ? configuredUpstreamProvider : null,
+  environment: pluginEnvironment
+}));
+registerPluginShutdown({
+  async close() {
+    readiness.close();
+    await Promise.all([pluginInspector.close(), pluginExecutor.close()]);
   }
-}
+});
 
-async function invokeCapability(type, capability, operation, payload) {
-  const plugins = pluginManager.discover({ type, capability })
-    .filter(({ manifest }) => manifest.type === type && manifest.capabilities.includes(capability))
+async function invokeCapability(entries, type, capability, operation, payload) {
+  const plugins = pluginManager.discover({ type, capability }, entries)
     .sort((a, b) => a.manifest.priority - b.manifest.priority || a.manifest.id.localeCompare(b.manifest.id));
   const results = [];
-  for (const { manifest } of plugins) {
+  for (const plugin of plugins) {
+    const { manifest } = plugin;
     try {
-      const response = await pluginManager.invoke(manifest.id, operation, { requestId: `${payload.requestId}:${manifest.id}`, payload }, pluginEnvironment(manifest));
+      const response = await pluginManager.invokeResolved(plugin, operation, { requestId: `${payload.requestId}:${manifest.id}`, payload }, pluginEnvironment(manifest));
       if (!response.ok) throw new Error(response.error || `Plugin ${manifest.id} failed`);
       results.push({ plugin: manifest, result: response.result || {} });
     } catch (error) {
@@ -118,16 +120,16 @@ async function invokeCapability(type, capability, operation, payload) {
   return results;
 }
 
-async function applyMiddlewarePlugins({ requestId, from, to, rawEmail, sourceIp }) {
+async function applyMiddlewarePlugins(entries, { requestId, from, to, rawEmail, sourceIp }) {
   // Plugins get text; the exact bytes are kept unless a plugin changes the message.
   const originalText = Buffer.isBuffer(rawEmail) ? rawEmail.toString('utf8') : null;
   let current = { from, to, rawEmail: originalText ?? rawEmail };
-  const middleware = pluginManager.discover({ type: 'middleware' })
-    .filter(({ manifest }) => manifest.type === 'middleware')
+  const middleware = pluginManager.discover({ type: 'middleware' }, entries)
     .sort((a, b) => a.manifest.priority - b.manifest.priority || a.manifest.id.localeCompare(b.manifest.id));
-  for (const { manifest } of middleware) {
+  for (const plugin of middleware) {
+    const { manifest } = plugin;
     try {
-      const response = await pluginManager.invoke(manifest.id, 'transform', {
+      const response = await pluginManager.invokeResolved(plugin, 'transform', {
         requestId: `${requestId}:${manifest.id}`,
         payload: { ...current, sourceIp }
       }, pluginEnvironment(manifest));
@@ -173,23 +175,21 @@ async function start() {
   const receiptStore = compatibility.receipts ? createDeliveryReceiptStore({ dbPath: path.join(dataDir, 'delivery-receipts.db') }) : null;
   app.use(express.json({ limit: '50mb' }));
   app.get('/health', (req, res) => {
-    const ready = !compatibility.pluginStrict || pluginReadiness();
     res.set('Cache-Control', 'no-store');
-    if (ready && receiptStore && webhookSecret && req.headers['x-webhook-secret'] === webhookSecret) {
+    const authenticated = webhookSecret && req.headers['x-webhook-secret'] === webhookSecret;
+    const inbound = req.query.scope === 'inbound';
+    if (inbound && !authenticated) return res.sendStatus(403);
+    const snapshot = readiness.current();
+    const ready = !compatibility.pluginStrict || (inbound ? snapshot.inboundReady : snapshot.ready);
+    if (ready && receiptStore && authenticated) {
       res.set('X-Mailbridge-Delivery-Receipts', 'active');
     }
     res.type('text/plain').status(ready ? 200 : 503).send(ready ? 'OK' : 'Required plugin unavailable');
   });
-  app.get('/api/plugins/status', (req, res) => {
-    if (!process.env.WEBHOOK_SECRET || req.headers['x-webhook-secret'] !== process.env.WEBHOOK_SECRET) return res.status(403).json({ error: 'Forbidden' });
-    const plugins = pluginManager.status().map(entry => {
-      let ready = !entry.error;
-      if (ready && entry.enabled) {
-        try { pluginEnvironment(entry.manifest); } catch { ready = false; }
-      }
-      return { id: entry.id, version: entry.version, type: entry.type, enabled: entry.enabled, state: !entry.enabled ? 'disabled' : ready ? 'ready' : 'unavailable' };
-    });
-    return res.json({ profile: compatibility.profile, ready: pluginReadiness(), plugins, execution: pluginExecutor.status() });
+  app.get('/api/plugins/status', async (req, res) => {
+    if (!webhookSecret || req.headers['x-webhook-secret'] !== webhookSecret) return res.status(403).json({ error: 'Forbidden' });
+    const { plugins, ready } = await readiness.refresh();
+    return res.json({ profile: compatibility.profile, ready, plugins, execution: pluginExecutor.status() });
   });
 
   const queueCrypto = createQueueCrypto();
@@ -227,9 +227,10 @@ async function start() {
   const sendViaUpstream = async ({ provider = configuredUpstreamProvider, from, to, rawInput }) => {
     const providerId = String(provider || configuredUpstreamProvider).trim().toLowerCase();
     if (providerId === 'cloudflare') return sendViaCloudflare(from, to, rawInput);
-    const { manifest } = pluginManager.find(providerId);
+    const plugin = pluginManager.find(providerId, await pluginInspector.inspect());
+    const { manifest } = plugin;
     if (manifest.type !== 'provider') throw new Error(`Plugin ${providerId} is not an outbound provider`);
-    const response = await pluginManager.invoke(providerId, 'deliver', {
+    const response = await pluginManager.invokeResolved(plugin, 'deliver', {
       requestId: `${providerId}-${Date.now()}`,
       payload: { from, to, rawInput: Buffer.from(rawInput).toString('base64'), context: { relayHostname: mailbridgeHostname, injectHeaders: smtpRelayInjectHeaders, fromFallback: relayFromFallback } }
     }, pluginEnvironment(manifest));
@@ -244,8 +245,8 @@ async function start() {
     postmarkUrl: process.env.POSTMARK_SPAMCHECK_URL,
     log: logVerbose
   });
-  const classifyWithPlugins = async (rawEmail, requestId) => {
-    const results = await invokeCapability('scanner', 'classification', 'scan', { rawEmail: rawToText(rawEmail), requestId });
+  const classifyWithPlugins = async (entries, rawEmail, requestId) => {
+    const results = await invokeCapability(entries, 'scanner', 'classification', 'scan', { rawEmail: rawToText(rawEmail), requestId });
     const match = results.find(({ result }) => result.spam === '1' || result.spam === '0');
     return match ? { ...match.result, pluginId: match.plugin.id, pluginVersion: match.plugin.version } : null;
   };
@@ -355,7 +356,8 @@ async function start() {
     const gtubeDetected = containsGtube(raw);
 
     try {
-      const reputationResults = await invokeCapability('scanner', 'reputation', 'scan', { senderIp: sourceIp, envelopeFrom: from, rawEmail: rawToText(raw), requestId });
+      const entries = await pluginInspector.inspect();
+      const reputationResults = await invokeCapability(entries, 'scanner', 'reputation', 'scan', { senderIp: sourceIp, envelopeFrom: from, rawEmail: rawToText(raw), requestId });
       const reputationMatch = reputationResults.find(({ result }) => result.blocked);
       const reputationCheck = reputationMatch ? { ...reputationMatch.result, pluginId: reputationMatch.plugin.id, pluginVersion: reputationMatch.plugin.version } : {};
       const senderDomain = reputationCheck.senderDomain || extractDomainFromAddress(from);
@@ -390,7 +392,7 @@ async function start() {
       } catch (spamError) {
         console.warn(logLine(`[${requestId}] ${spamError.message}. Falling back to classification plugins.`));
         spamSource = 'plugin-fallback';
-        const classificationFallback = await classifyWithPlugins(raw, requestId);
+        const classificationFallback = await classifyWithPlugins(entries, raw, requestId);
         await logClassificationEvent({
           requestId,
           from,
@@ -447,7 +449,7 @@ async function start() {
       }
 
       if (isQuestionable) {
-        const classificationResult = await classifyWithPlugins(raw, requestId);
+        const classificationResult = await classifyWithPlugins(entries, raw, requestId);
         await logClassificationEvent({
           requestId,
           from,
@@ -522,7 +524,7 @@ async function start() {
 
       const taggedRaw = applySpamSubjectTag(raw, finalSpamVerdict, spamSubjectTag);
       const finalRaw = prependHeadersToRaw(taggedRaw, headers);
-      const middlewareResult = await applyMiddlewarePlugins({ requestId, from, to, rawEmail: finalRaw, sourceIp });
+      const middlewareResult = await applyMiddlewarePlugins(entries, { requestId, from, to, rawEmail: finalRaw, sourceIp });
       if (middlewareResult.rejected) {
         await auditStore.logEvent({ requestId, eventType: 'middleware_blocked', direction: 'inbound', target: 'local_mail', outcome: 'blocked', sender: from, recipient: to, sourceIp, errorMessage: middlewareResult.reason, details: { pluginId: middlewareResult.pluginId, pluginVersion: middlewareResult.pluginVersion } });
         return { statusCode: 406, body: 'Rejected by middleware' };
@@ -560,6 +562,7 @@ async function start() {
       statusCode === 413 ? 'Payload too large' : statusCode === 400 ? 'Invalid JSON' : 'Mail processing temporarily unavailable'
     );
   });
+  if (compatibility.pluginStrict) await readiness.start();
   const httpServer = app.listen(port, '0.0.0.0', () => console.log(`Mail Bridge HTTP listener running on port ${httpServer.address().port}`));
 
   if (smtpRelayEnabled) {

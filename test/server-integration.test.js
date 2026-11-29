@@ -8,7 +8,34 @@ const crypto = require('node:crypto');
 const { spawn } = require('node:child_process');
 const { once } = require('node:events');
 const { SMTPServer } = require('smtp-server');
+const { inventory } = require('../lib/plugin-install');
 const { encryptPayloadWithPublicKey } = require('../lib/inbound-message-crypto');
+
+// Two local managed releases with separate version directories, no package download.
+function middlewareRecord(root, version) {
+  const release = '.versions/stamp/' + version;
+  const directory = release + '/node_modules/stamp';
+  const installed = path.join(root, directory);
+  const contract = { type: 'middleware', capabilities: [], failurePolicy: 'fail-closed' };
+  fs.mkdirSync(installed, { recursive: true });
+  fs.writeFileSync(path.join(installed, 'mailbridge-plugin.json'), JSON.stringify({
+    apiVersion: 1, id: 'stamp', version, entrypoint: 'index.js', config: {}, secrets: {}, ...contract
+  }));
+  fs.writeFileSync(path.join(installed, 'index.js'), `
+    const input = require('node:readline').createInterface({ input: process.stdin });
+    input.once('line', line => {
+      const { requestId, payload } = JSON.parse(line);
+      const result = { action: 'continue', rawEmail: 'X-Test-Release: ${version}\\r\\n' + payload.rawEmail };
+      process.stdout.write(JSON.stringify({ requestId, ok: true, result }) + '\\n');
+      input.close();
+    });
+  `);
+  const integrity = 'sha512-Zml4dHVyZQ==';
+  fs.writeFileSync(path.join(root, release, 'package-lock.json'), JSON.stringify({
+    lockfileVersion: 3, packages: { 'node_modules/stamp': { version, resolved: 'https://fixture.invalid/stamp.tgz', integrity } }
+  }));
+  return { ...contract, directory, release, version, package: 'stamp', enabled: true, integrity, files: inventory(path.join(root, release)) };
+}
 
 for (const profile of ['legacy', 'modern']) test(`running ${profile} backend preserves delivery and authentication contracts`, { timeout: 20000 }, async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mailbridge-integration-'));
@@ -33,7 +60,14 @@ for (const profile of ['legacy', 'modern']) test(`running ${profile} backend pre
     }
   });
   await new Promise(resolve => smtp.listen(0, '127.0.0.1', resolve));
-  const spamd = net.createServer(socket => { socket.resume(); socket.on('end', () => socket.end('SPAMD/1.5 0 EX_OK\r\nSpam: False ; -1.0 / 5.0\r\n\r\n')); });
+  let onSpamCheck = () => {};
+  const spamd = net.createServer(socket => {
+    socket.resume();
+    socket.on('end', () => {
+      onSpamCheck();
+      socket.end('SPAMD/1.5 0 EX_OK\r\nSpam: False ; -1.0 / 5.0\r\n\r\n');
+    });
+  });
   spamd.listen(0, '127.0.0.1');
   await once(spamd, 'listening');
   const child = spawn(process.execPath, ['server.js'], { cwd: root, windowsHide: true,
@@ -77,6 +111,12 @@ for (const profile of ['legacy', 'modern']) test(`running ${profile} backend pre
   const authenticatedHealth = await fetch(healthUrl, { headers: { 'X-Webhook-Secret': 'synthetic-webhook' } });
   assert.equal(authenticatedHealth.status, 200);
   assert.equal(authenticatedHealth.headers.get('X-Mailbridge-Delivery-Receipts'), profile === 'modern' ? 'active' : null);
+  const inboundHealthUrl = healthUrl + '?scope=inbound';
+  assert.equal((await fetch(inboundHealthUrl)).status, 403);
+  const probe = () => fetch(inboundHealthUrl, { headers: { 'X-Webhook-Secret': 'synthetic-webhook' } });
+  const inboundHealth = await probe();
+  assert.equal(inboundHealth.status, 200);
+  assert.equal(inboundHealth.headers.get('X-Mailbridge-Delivery-Receipts'), profile === 'modern' ? 'active' : null);
   const recovered = await fetch(`${url}/recovery`, { method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Webhook-Secret': 'synthetic-webhook', 'X-Mailbridge-Delivery-Id': 'fixture-1' },
     body: JSON.stringify({ encryptedPayload }) });
@@ -107,10 +147,36 @@ for (const profile of ['legacy', 'modern']) test(`running ${profile} backend pre
   assert.equal(await invalidJson.text(), 'Invalid JSON');
   assert.equal(messages.length, profile === 'modern' ? 1 : 2);
   if (profile === 'modern') {
-    fs.writeFileSync(path.join(root, 'data', 'plugins.lock.json'), JSON.stringify({ apiVersion: 1, plugins: { missing: { version: '1.0.0', enabled: true, type: 'middleware', failurePolicy: 'fail-closed' } } }));
-    const health = await fetch(`http://127.0.0.1:${httpPort}/health`);
-    assert.equal(health.status, 503);
+    // Upgrade while the webhook awaits spamd, between verification and middleware dispatch.
+    const pluginsDir = path.join(root, 'data', 'plugins');
+    const oldRelease = middlewareRecord(pluginsDir, '1.0.0');
+    const newRelease = middlewareRecord(pluginsDir, '2.0.0');
+    const select = stamp => fs.writeFileSync(path.join(root, 'data', 'plugins.lock.json'), JSON.stringify({ apiVersion: 1, plugins: { stamp } }));
+    select(oldRelease);
+    smtpCode = 0;
+    onSpamCheck = () => { select(newRelease); onSpamCheck = () => {}; };
+    assert.equal((await post(payload, 'in-flight-release')).status, 200);
+    assert.match(messages.at(-1).raw, /X-Test-Release: 1\.0\.0/);
+    assert.equal((await post(payload, 'next-release')).status, 200);
+    assert.match(messages.at(-1).raw, /X-Test-Release: 2\.0\.0/);
+    const setMissingPlugin = type => fs.writeFileSync(path.join(root, 'data', 'plugins.lock.json'), JSON.stringify({
+      apiVersion: 1, plugins: { missing: { version: '1.0.0', enabled: true, type, failurePolicy: 'fail-closed' } }
+    }));
+    const refresh = async () => (await fetch(`http://127.0.0.1:${httpPort}/api/plugins/status`,
+      { headers: { 'X-Webhook-Secret': 'synthetic-webhook' } })).json();
+    setMissingPlugin('provider');
+    assert.equal((await refresh()).ready, false);
+    assert.equal((await fetch(healthUrl)).status, 503);
+    const inboundOnly = await probe();
+    assert.equal(inboundOnly.status, 200);
+    assert.equal(inboundOnly.headers.get('X-Mailbridge-Delivery-Receipts'), 'active');
+
+    setMissingPlugin('middleware');
+    assert.equal((await probe()).status, 200, 'health reads the current cached snapshot');
     assert.equal((await post({ ...payload, raw: payload.raw + 'missing required plugin' }, 'plugin-unavailable')).status, 503);
-    assert.equal(messages.length, 1);
+    await refresh();
+    const unavailable = await probe();
+    assert.equal(unavailable.status, 503);
+    assert.equal(unavailable.headers.get('X-Mailbridge-Delivery-Receipts'), null);
   }
 });

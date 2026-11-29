@@ -86,7 +86,7 @@ test('sweep re-queues stored mail older than the minimum age once the backend is
     return healthyBackend();
   });
   assert.deepEqual(await sweepStoredMessages(env), { requeued: 2 });
-  assert.deepEqual(probed, [['https://bridge.example/health', 'manual', 's']]);
+  assert.deepEqual(probed, [['https://bridge.example/health?scope=inbound', 'manual', 's']]);
   assert.deepEqual(batches.flat().map(m => m.body), [
     { objectKey: 'inbound/2026-11-09/old-1.bin', encryptionVersion: 'v1', requireDeliveryReceipt: true },
     { objectKey: 'inbound/2026-11-09/old-2.bin', encryptionVersion: 'v1', requireDeliveryReceipt: true },

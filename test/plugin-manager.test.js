@@ -175,3 +175,14 @@ test('a plugin exiting during a large stdin write rejects without crashing the h
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, 'safely rejected');
 });
+
+test('strict operation selection treats missing capability and invalid type metadata as potentially affected', () => {
+  const manager = createPluginManager({ strict: true });
+  const scope = { type: 'scanner', capability: 'reputation' };
+  const unavailable = { id: 'missing', enabled: true, error: 'unavailable release' };
+  for (const metadata of [{ type: 'scanner' }, { type: 'unrecognized' }, {}]) {
+    assert.throws(() => manager.discover(scope, [{ ...unavailable, ...metadata }]), /unavailable/);
+  }
+  assert.deepEqual(manager.discover(scope, [{ ...unavailable, type: 'provider' }]), []);
+  assert.deepEqual(manager.discover(scope, [{ ...unavailable, type: 'scanner', capabilities: ['classification'] }]), []);
+});

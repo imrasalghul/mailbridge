@@ -125,6 +125,22 @@ test('upgrade and rollback atomically select immutable versions without removing
   assert.ok(fs.existsSync(first.directory), 'retired code remains safe for an in-flight process');
 });
 
+test('invocation dispatches the release selected before an upgrade', async t => {
+  const { manager } = fixture(t, { executor: { run: request => request } });
+  manager.install('example-scanner@1.0.0', { npmRunner: fakeNpm(), enabled: true });
+  const [selected] = manager.discover({ type: 'scanner' });
+  const credentials = { secrets: { token: 'synthetic-for-' + selected.manifest.version } };
+  manager.upgrade('example-scanner@2.0.0', { npmRunner: fakeNpm() });
+
+  const request = await manager.invokeResolved(selected, 'scan', { requestId: 'snapshot' }, credentials);
+  assert.equal(request.manifest, selected.manifest);
+  assert.equal(request.pluginDirectory, selected.directory);
+  assert.equal(request.releaseDirectory, selected.releaseDirectory);
+  assert.equal(request.secrets.token, 'synthetic-for-1.0.0');
+  const current = await manager.invoke('scanner', 'scan', { requestId: 'current' });
+  assert.equal(current.manifest.version, '2.0.0');
+});
+
 test('strict integrity failures are scoped and reported without silently skipping enabled plugins', t => {
   const { manager } = fixture(t);
   const installed = manager.install('example-scanner@1.0.0', { npmRunner: fakeNpm(), enabled: true });
