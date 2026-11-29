@@ -83,18 +83,35 @@ const pluginManager = createPluginManager({
 const pluginConfigPath = process.env.MAILBRIDGE_PLUGIN_CONFIG_FILE || path.join(dataDir, 'plugins.config.json');
 const legacyPluginConfig = compatibility.pluginStrict ? {} : loadPluginConfig(pluginConfigPath, { log: message => console.warn(logLine(message)) });
 
-function pluginEnvironment(manifest) {
-  return resolvePluginEnvironment(manifest, {
-    config: compatibility.pluginStrict ? loadPluginConfig(pluginConfigPath, { strict: true }) : legacyPluginConfig,
-    strict: compatibility.pluginStrict
-  });
+async function inspectPlugins(applies = () => true) {
+  const entries = await pluginInspector.inspect();
+  let config = legacyPluginConfig;
+  let configError;
+  if (compatibility.pluginStrict && entries.some(entry => entry.enabled && !entry.error && applies(entry.manifest))) {
+    try { config = loadPluginConfig(pluginConfigPath, { strict: true }); }
+    catch (error) { configError = error; }
+  }
+  function environment(manifest) {
+    // Fail under the selected plugin's own policy only when that plugin is used.
+    if (configError) throw configError;
+    return resolvePluginEnvironment(manifest, { config, strict: compatibility.pluginStrict });
+  }
+  return { entries, environment };
 }
 
-const readiness = createPluginReadinessMonitor(async () => pluginReadiness(await pluginInspector.inspect(), {
-  strict: compatibility.pluginStrict,
-  requiredProvider: smtpRelayEnabled && configuredUpstreamProvider !== 'cloudflare' ? configuredUpstreamProvider : null,
-  environment: pluginEnvironment
-}));
+function isInboundPlugin(manifest) {
+  return manifest.type === 'middleware' || (manifest.type === 'scanner' &&
+    manifest.capabilities.some(capability => capability === 'reputation' || capability === 'classification'));
+}
+
+const readiness = createPluginReadinessMonitor(async () => {
+  const { entries, environment } = await inspectPlugins();
+  return pluginReadiness(entries, {
+    strict: compatibility.pluginStrict,
+    requiredProvider: smtpRelayEnabled && configuredUpstreamProvider !== 'cloudflare' ? configuredUpstreamProvider : null,
+    environment
+  });
+});
 registerPluginShutdown({
   async close() {
     readiness.close();
@@ -102,14 +119,14 @@ registerPluginShutdown({
   }
 });
 
-async function invokeCapability(entries, type, capability, operation, payload) {
+async function invokeCapability({ entries, environment }, type, capability, operation, payload) {
   const plugins = pluginManager.discover({ type, capability }, entries)
     .sort((a, b) => a.manifest.priority - b.manifest.priority || a.manifest.id.localeCompare(b.manifest.id));
   const results = [];
   for (const plugin of plugins) {
     const { manifest } = plugin;
     try {
-      const response = await pluginManager.invokeResolved(plugin, operation, { requestId: `${payload.requestId}:${manifest.id}`, payload }, pluginEnvironment(manifest));
+      const response = await pluginManager.invokeResolved(plugin, operation, { requestId: `${payload.requestId}:${manifest.id}`, payload }, environment(manifest));
       if (!response.ok) throw new Error(response.error || `Plugin ${manifest.id} failed`);
       results.push({ plugin: manifest, result: response.result || {} });
     } catch (error) {
@@ -120,7 +137,7 @@ async function invokeCapability(entries, type, capability, operation, payload) {
   return results;
 }
 
-async function applyMiddlewarePlugins(entries, { requestId, from, to, rawEmail, sourceIp }) {
+async function applyMiddlewarePlugins({ entries, environment }, { requestId, from, to, rawEmail, sourceIp }) {
   // Plugins get text; the exact bytes are kept unless a plugin changes the message.
   const originalText = Buffer.isBuffer(rawEmail) ? rawEmail.toString('utf8') : null;
   let current = { from, to, rawEmail: originalText ?? rawEmail };
@@ -132,7 +149,7 @@ async function applyMiddlewarePlugins(entries, { requestId, from, to, rawEmail, 
       const response = await pluginManager.invokeResolved(plugin, 'transform', {
         requestId: `${requestId}:${manifest.id}`,
         payload: { ...current, sourceIp }
-      }, pluginEnvironment(manifest));
+      }, environment(manifest));
       if (!response.ok) throw Object.assign(new Error(response.error || `Middleware ${manifest.id} failed`), { permanent: response.permanent });
       const result = response.result || {};
       if (result.action === 'reject') return { rejected: true, reason: result.reason || manifest.id, pluginId: manifest.id, pluginVersion: manifest.version };
@@ -227,13 +244,14 @@ async function start() {
   const sendViaUpstream = async ({ provider = configuredUpstreamProvider, from, to, rawInput }) => {
     const providerId = String(provider || configuredUpstreamProvider).trim().toLowerCase();
     if (providerId === 'cloudflare') return sendViaCloudflare(from, to, rawInput);
-    const plugin = pluginManager.find(providerId, await pluginInspector.inspect());
+    const { entries, environment } = await inspectPlugins(manifest => manifest.id === providerId && manifest.type === 'provider');
+    const plugin = pluginManager.find(providerId, entries);
     const { manifest } = plugin;
     if (manifest.type !== 'provider') throw new Error(`Plugin ${providerId} is not an outbound provider`);
     const response = await pluginManager.invokeResolved(plugin, 'deliver', {
       requestId: `${providerId}-${Date.now()}`,
       payload: { from, to, rawInput: Buffer.from(rawInput).toString('base64'), context: { relayHostname: mailbridgeHostname, injectHeaders: smtpRelayInjectHeaders, fromFallback: relayFromFallback } }
-    }, pluginEnvironment(manifest));
+    }, environment(manifest));
     if (!response.ok) throw Object.assign(new Error(response.error || `Provider ${providerId} failed`), { permanent: response.permanent, statusCode: response.statusCode, pluginId: manifest.id, pluginVersion: manifest.version });
     return { ...(response.result || {}), pluginId: manifest.id, pluginVersion: manifest.version };
   };
@@ -245,8 +263,8 @@ async function start() {
     postmarkUrl: process.env.POSTMARK_SPAMCHECK_URL,
     log: logVerbose
   });
-  const classifyWithPlugins = async (entries, rawEmail, requestId) => {
-    const results = await invokeCapability(entries, 'scanner', 'classification', 'scan', { rawEmail: rawToText(rawEmail), requestId });
+  const classifyWithPlugins = async (snapshot, rawEmail, requestId) => {
+    const results = await invokeCapability(snapshot, 'scanner', 'classification', 'scan', { rawEmail: rawToText(rawEmail), requestId });
     const match = results.find(({ result }) => result.spam === '1' || result.spam === '0');
     return match ? { ...match.result, pluginId: match.plugin.id, pluginVersion: match.plugin.version } : null;
   };
@@ -356,8 +374,8 @@ async function start() {
     const gtubeDetected = containsGtube(raw);
 
     try {
-      const entries = await pluginInspector.inspect();
-      const reputationResults = await invokeCapability(entries, 'scanner', 'reputation', 'scan', { senderIp: sourceIp, envelopeFrom: from, rawEmail: rawToText(raw), requestId });
+      const snapshot = await inspectPlugins(isInboundPlugin);
+      const reputationResults = await invokeCapability(snapshot, 'scanner', 'reputation', 'scan', { senderIp: sourceIp, envelopeFrom: from, rawEmail: rawToText(raw), requestId });
       const reputationMatch = reputationResults.find(({ result }) => result.blocked);
       const reputationCheck = reputationMatch ? { ...reputationMatch.result, pluginId: reputationMatch.plugin.id, pluginVersion: reputationMatch.plugin.version } : {};
       const senderDomain = reputationCheck.senderDomain || extractDomainFromAddress(from);
@@ -392,7 +410,7 @@ async function start() {
       } catch (spamError) {
         console.warn(logLine(`[${requestId}] ${spamError.message}. Falling back to classification plugins.`));
         spamSource = 'plugin-fallback';
-        const classificationFallback = await classifyWithPlugins(entries, raw, requestId);
+        const classificationFallback = await classifyWithPlugins(snapshot, raw, requestId);
         await logClassificationEvent({
           requestId,
           from,
@@ -449,7 +467,7 @@ async function start() {
       }
 
       if (isQuestionable) {
-        const classificationResult = await classifyWithPlugins(entries, raw, requestId);
+        const classificationResult = await classifyWithPlugins(snapshot, raw, requestId);
         await logClassificationEvent({
           requestId,
           from,
@@ -524,7 +542,7 @@ async function start() {
 
       const taggedRaw = applySpamSubjectTag(raw, finalSpamVerdict, spamSubjectTag);
       const finalRaw = prependHeadersToRaw(taggedRaw, headers);
-      const middlewareResult = await applyMiddlewarePlugins(entries, { requestId, from, to, rawEmail: finalRaw, sourceIp });
+      const middlewareResult = await applyMiddlewarePlugins(snapshot, { requestId, from, to, rawEmail: finalRaw, sourceIp });
       if (middlewareResult.rejected) {
         await auditStore.logEvent({ requestId, eventType: 'middleware_blocked', direction: 'inbound', target: 'local_mail', outcome: 'blocked', sender: from, recipient: to, sourceIp, errorMessage: middlewareResult.reason, details: { pluginId: middlewareResult.pluginId, pluginVersion: middlewareResult.pluginVersion } });
         return { statusCode: 406, body: 'Rejected by middleware' };

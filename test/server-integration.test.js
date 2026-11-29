@@ -12,20 +12,21 @@ const { inventory } = require('../lib/plugin-install');
 const { encryptPayloadWithPublicKey } = require('../lib/inbound-message-crypto');
 
 // Two local managed releases with separate version directories, no package download.
-function middlewareRecord(root, version) {
+function middlewareRecord(root, version, failurePolicy = 'fail-closed') {
   const release = '.versions/stamp/' + version;
   const directory = release + '/node_modules/stamp';
   const installed = path.join(root, directory);
-  const contract = { type: 'middleware', capabilities: [], failurePolicy: 'fail-closed' };
+  const contract = { type: 'middleware', capabilities: [], failurePolicy };
   fs.mkdirSync(installed, { recursive: true });
   fs.writeFileSync(path.join(installed, 'mailbridge-plugin.json'), JSON.stringify({
-    apiVersion: 1, id: 'stamp', version, entrypoint: 'index.js', config: {}, secrets: {}, ...contract
+    apiVersion: 1, id: 'stamp', version, entrypoint: 'index.js', config: { label: { type: 'string', required: true } }, secrets: {}, ...contract
   }));
   fs.writeFileSync(path.join(installed, 'index.js'), `
     const input = require('node:readline').createInterface({ input: process.stdin });
     input.once('line', line => {
       const { requestId, payload } = JSON.parse(line);
-      const result = { action: 'continue', rawEmail: 'X-Test-Release: ${version}\\r\\n' + payload.rawEmail };
+      const { label } = JSON.parse(process.env.MAILBRIDGE_PLUGIN_CONFIG_JSON);
+      const result = { action: 'continue', rawEmail: 'X-Test-Release: ${version} ' + label + '\\r\\n' + payload.rawEmail };
       process.stdout.write(JSON.stringify({ requestId, ok: true, result }) + '\\n');
       input.close();
     });
@@ -151,20 +152,33 @@ for (const profile of ['legacy', 'modern']) test(`running ${profile} backend pre
     const pluginsDir = path.join(root, 'data', 'plugins');
     const oldRelease = middlewareRecord(pluginsDir, '1.0.0');
     const newRelease = middlewareRecord(pluginsDir, '2.0.0');
-    const select = stamp => fs.writeFileSync(path.join(root, 'data', 'plugins.lock.json'), JSON.stringify({ apiVersion: 1, plugins: { stamp } }));
-    select(oldRelease);
+    const configPath = path.join(root, 'data', 'plugins.config.json');
+    const writeRegistry = stamp => fs.writeFileSync(path.join(root, 'data', 'plugins.lock.json'), JSON.stringify({ apiVersion: 1, plugins: { stamp } }));
+    const select = (stamp, label) => {
+      fs.writeFileSync(configPath, JSON.stringify({ stamp: { label } }));
+      writeRegistry(stamp);
+    };
+    select(oldRelease, 'old-setting');
     smtpCode = 0;
-    onSpamCheck = () => { select(newRelease); onSpamCheck = () => {}; };
+    onSpamCheck = () => { select(newRelease, 'new-setting'); onSpamCheck = () => {}; };
     assert.equal((await post(payload, 'in-flight-release')).status, 200);
-    assert.match(messages.at(-1).raw, /X-Test-Release: 1\.0\.0/);
+    assert.match(messages.at(-1).raw, /X-Test-Release: 1\.0\.0 old-setting/);
     assert.equal((await post(payload, 'next-release')).status, 200);
-    assert.match(messages.at(-1).raw, /X-Test-Release: 2\.0\.0/);
+    assert.match(messages.at(-1).raw, /X-Test-Release: 2\.0\.0 new-setting/);
+    fs.writeFileSync(configPath, 'invalid JSON');
+    assert.equal((await post(payload, 'invalid-required-config')).status, 503);
+    writeRegistry(middlewareRecord(pluginsDir, '3.0.0', 'fail-open'));
+    assert.equal((await post(payload, 'invalid-optional-config')).status, 200);
+    assert.doesNotMatch(messages.at(-1).raw, /X-Test-Release:/);
+    writeRegistry({ ...newRelease, enabled: false });
+    assert.equal((await post(payload, 'disabled-config')).status, 200);
     const setMissingPlugin = type => fs.writeFileSync(path.join(root, 'data', 'plugins.lock.json'), JSON.stringify({
       apiVersion: 1, plugins: { missing: { version: '1.0.0', enabled: true, type, failurePolicy: 'fail-closed' } }
     }));
     const refresh = async () => (await fetch(`http://127.0.0.1:${httpPort}/api/plugins/status`,
       { headers: { 'X-Webhook-Secret': 'synthetic-webhook' } })).json();
     setMissingPlugin('provider');
+    assert.equal((await post(payload, 'unrelated-provider')).status, 200);
     assert.equal((await refresh()).ready, false);
     assert.equal((await fetch(healthUrl)).status, 503);
     const inboundOnly = await probe();
