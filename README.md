@@ -33,7 +33,7 @@ trusted CIDR-restricted SMTP client
 
 ## Quick Start
 
-For the Compose installation, you need Node.js 22.23.4 or newer, Docker with Compose, a private SMTP server and access to Cloudflare Email Routing, Workers, R2 and Queues. For a systemd installation, follow the [APT installation instructions](#debian-ubuntu-and-proxmox-mail-gateway).
+For the Compose installation, you need Node.js 22.23.5 or newer, Docker with Compose, a private SMTP server and access to Cloudflare Email Routing, Workers, R2 and Queues. For a systemd installation, follow the [APT installation instructions](#debian-ubuntu-and-proxmox-mail-gateway).
 
 ```bash
 git clone https://github.com/imrasalghul/mailbridge.git

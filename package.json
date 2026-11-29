@@ -4,7 +4,7 @@
   "description": "Bridge Cloudflare Worker to a local mail server",
   "main": "server.js",
   "engines": {
-    "node": ">=22.23.4"
+    "node": ">=22.23.5"
   },
   "scripts": {
     "setup": "node scripts/setup.js",

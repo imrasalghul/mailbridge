@@ -54,6 +54,7 @@ jobs:
           EXPECTED_REVISION: ${{ matrix.revision }}
         run: |
           apt-get install -y --no-install-recommends ./dist/debian/mailbridge_*_amd64.deb
+          test "$(/opt/mailbridge/node/bin/node --version)" = "v22.23.5"
           upstream_version="$(/opt/mailbridge/node/bin/node -p 'require("./package.json").version')"
           test "$(dpkg-query -W -f='${Status} ${Architecture} ${Version}' mailbridge)" = "install ok installed amd64 ${upstream_version}${EXPECTED_REVISION}"
           cd /opt/mailbridge/app

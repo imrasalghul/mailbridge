@@ -22,7 +22,7 @@ Create an empty directory with three files. In `package.json`, replace `your-sco
   "version": "1.0.0",
   "type": "commonjs",
   "files": ["index.js", "mailbridge-plugin.json"],
-  "engines": { "node": ">=22.23.4" }
+  "engines": { "node": ">=22.23.5" }
 }
 ```
 

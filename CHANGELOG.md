@@ -17,6 +17,8 @@ Thank you to first-time contributor [@meceware](https://github.com/meceware) for
 
 ### Dependencies
 
+- The Debian and Ubuntu packages, Mailbridge container, and default plugin container use Node.js 22.23.5, which includes the [November 11 security fixes](https://nodejs.org/en/blog/vulnerability/november-2026-security-releases/).
+
 - Update body-parser to 2.4.0 and follow-redirects to 1.16.3 for their HTTP request and redirect security fixes. Guided setup and Worker builds now use the same pinned Wrangler 4.169.0 release.
 
 ### Delivery recovery
