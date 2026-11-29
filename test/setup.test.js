@@ -26,7 +26,7 @@ function removePluginFixture(root) {
   fs.rmSync(root, { recursive: true, force: true });
 }
 
-function setupWithPluginFixture(t, { id, type }) {
+function setupWithPluginFixture(t, { id, type, config = {}, secrets = {} }) {
   const pluginModule = require('../lib/plugin-manager');
   const makeManager = pluginModule.createPluginManager;
   t.mock.method(pluginModule, 'createPluginManager', options => {
@@ -38,15 +38,19 @@ function setupWithPluginFixture(t, { id, type }) {
       const pluginPath = path.join(cwd, 'node_modules', name);
       fs.mkdirSync(pluginPath, { recursive: true });
       fs.writeFileSync(path.join(pluginPath, 'package.json'), JSON.stringify({ name, version }));
-      fs.writeFileSync(path.join(pluginPath, 'mailbridge-plugin.json'), JSON.stringify({ apiVersion: 1, id, version, type, failurePolicy: 'fail-closed', entrypoint: 'index.js', config: {}, secrets: {}, capabilities: type === 'provider' ? ['send'] : ['reputation'] }));
+      fs.writeFileSync(path.join(pluginPath, 'mailbridge-plugin.json'), JSON.stringify({ apiVersion: 1, id, version, type, failurePolicy: 'fail-closed', entrypoint: 'index.js', config, secrets, capabilities: type === 'provider' ? ['send'] : ['reputation'] }));
       fs.writeFileSync(path.join(pluginPath, 'index.js'), 'process.exit(0);');
       fs.writeFileSync(path.join(cwd, 'package-lock.json'), JSON.stringify({ lockfileVersion: 3, packages: { '': { dependencies: { [name]: version } }, [`node_modules/${name}`]: { version, resolved: `https://registry.npmjs.org/${name}/fixture.tgz`, integrity: 'sha512-Zml4dHVyZQ==' } } }));
     } });
-    const enable = manager.enable;
-    manager.enable = pluginId => {
-      assert.ok(fs.existsSync(path.join(path.dirname(options.pluginDirectory), 'plugins.config.json')), 'configuration must exist before activation');
-      return enable(pluginId);
-    };
+    const enableConfigured = manager.enableConfigured;
+    manager.enableConfigured = (selections, { beforeEnable, ...checks }) => enableConfigured(selections, {
+      ...checks,
+      beforeEnable() {
+        beforeEnable();
+        assert.ok(fs.existsSync(path.join(path.dirname(options.pluginDirectory), 'plugins.config.json')));
+        for (const { id } of selections) assert.equal(manager.loadLockfile().plugins[id].enabled, false);
+      }
+    });
     return manager;
   });
   const modulePath = require.resolve('../scripts/setup');
@@ -64,7 +68,7 @@ async function answerSetup(cwd, answers = {}, options = {}) {
     if (prompt.endsWith(': ')) {
       const configured = Object.entries(answers).find(([label]) => prompt.startsWith(label));
       const answer = configured ? configured[1] : prompt.startsWith('Overwrite ') ? 'yes' : '';
-      setImmediate(() => input.write(`${answer}\n`));
+      setImmediate(() => input.write(`${typeof answer === 'function' ? answer() : answer}\n`));
     }
     callback();
   } });
@@ -213,6 +217,118 @@ test('setup rejects a package that does not declare the requested named provider
     assert.equal(registry.plugins[manifest.id].enabled, false);
     t.mock.restoreAll();
   }
+});
+
+test('invalid scanner settings preserve the previous setup and leave the candidate disabled', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mailbridge-setup-invalid-scanner-'));
+  t.after(() => removePluginFixture(root));
+  await answerSetup(root);
+  const files = ['.env', 'wrangler.toml', 'data/plugins.config.json'].map(file => path.join(root, file));
+  const originals = files.map(file => fs.readFileSync(file, 'utf8'));
+  const setup = setupWithPluginFixture(t, { id: 'reputation-scanner', type: 'scanner', config: { threshold: { type: 'integer', minimum: 0, required: true } } });
+  const answers = { 'Enable Spamhaus plugin': 'yes', 'Exact npm package/version for Spamhaus': 'fixture-scanner@1.0.0', 'reputation-scanner threshold': 'invalid' };
+  await assert.rejects(answerSetup(root, answers, { setup }), /numeric plugin setting reputation-scanner.threshold/);
+  assert.deepEqual(files.map(file => fs.readFileSync(file, 'utf8')), originals);
+  const registry = () => JSON.parse(fs.readFileSync(path.join(root, 'data', 'plugins.lock.json'))).plugins['reputation-scanner'];
+  const candidate = registry();
+  assert.equal(candidate.enabled, false);
+  await answerSetup(root, { ...answers, 'reputation-scanner threshold': '4' }, { setup });
+  assert.equal(registry().release, candidate.release);
+  assert.equal(registry().enabled, true);
+});
+
+test('setup validates required secrets before activating or selecting an outbound provider', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mailbridge-setup-provider-secret-'));
+  t.after(() => removePluginFixture(root));
+  const setup = setupWithPluginFixture(t, { id: 'custom-provider', type: 'provider', secrets: { API_KEY: { required: true } } });
+  const answers = { 'Outbound provider': 'community', 'Exact npm package/version for provider plugin': 'fixture-provider@1.0.0' };
+  await assert.rejects(answerSetup(root, answers, { setup }), /required secret custom-provider.API_KEY/);
+  assert.equal(fs.existsSync(path.join(root, 'data', 'plugins.config.json')), false);
+  assert.equal(fs.existsSync(path.join(root, '.env')), false);
+  await answerSetup(root, { ...answers, 'custom-provider API_KEY': 'fixture-value' }, { setup });
+  const envPath = path.join(root, '.env');
+  const env = fs.readFileSync(envPath, 'utf8');
+  assert.equal(parse(env).MAILBRIDGE_PLUGIN_CUSTOM_PROVIDER_API_KEY, 'fixture-value');
+  assert.equal(parse(env).RELAY_UPSTREAM_PROVIDER, 'custom-provider');
+  const incomplete = env.replace('MAILBRIDGE_PLUGIN_CUSTOM_PROVIDER_API_KEY=fixture-value', 'MAILBRIDGE_PLUGIN_CUSTOM_PROVIDER_API_KEY=');
+  fs.writeFileSync(envPath, incomplete);
+  await assert.rejects(answerSetup(root, {}, { setup }), /required secret custom-provider.API_KEY/);
+  assert.equal(fs.readFileSync(envPath, 'utf8'), incomplete);
+});
+
+test('setup preserves malformed plugin configuration for the operator to repair', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mailbridge-setup-plugin-shape-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  await answerSetup(root);
+  const settings = path.join(root, 'data', 'plugins.config.json');
+  fs.writeFileSync(settings, '[]\n');
+  const env = fs.readFileSync(path.join(root, '.env'), 'utf8');
+  await assert.rejects(answerSetup(root, { 'Public Mailbridge hostname': 'changed.example.test' }), /Invalid plugin configuration/);
+  assert.equal(fs.readFileSync(settings, 'utf8'), '[]\n');
+  assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), env);
+});
+
+test('setup discards collected settings if the selected release was removed before saving', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mailbridge-setup-release-switched-'));
+  t.after(() => removePluginFixture(root));
+  const setup = setupWithPluginFixture(t, { id: 'custom-provider', type: 'provider', secrets: { API_KEY: { required: true } } });
+  const data = path.join(root, 'data');
+  const manager = require('../lib/plugin-manager').createPluginManager({ pluginDirectory: path.join(data, 'plugins'), lockfilePath: path.join(data, 'plugins.lock.json'), strict: true });
+  const answers = {
+    'Outbound provider': 'community', 'Exact npm package/version for provider plugin': 'fixture-provider@1.0.0',
+    'custom-provider API_KEY': 'fixture-value',
+    'Fallback outbound From address': () => { manager.remove('custom-provider'); return ''; }
+  };
+  await assert.rejects(answerSetup(root, answers, { setup }), /release|installed|selected/i);
+  for (const file of ['.env', 'wrangler.toml', 'data/plugins.config.json', 'secrets']) assert.equal(fs.existsSync(path.join(root, file)), false);
+});
+
+test('setup requires a verified npm release when retrying an exact package in legacy mode', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mailbridge-setup-loose-provider-'));
+  t.after(() => removePluginFixture(root));
+  const original = 'MAILBRIDGE_BEHAVIOR_PROFILE=legacy\n';
+  fs.writeFileSync(path.join(root, '.env'), original);
+  const pluginDirectory = path.join(root, 'data', 'plugins');
+  const loose = path.join(pluginDirectory, 'custom-provider');
+  fs.mkdirSync(loose, { recursive: true });
+  fs.writeFileSync(path.join(loose, 'package.json'), JSON.stringify({ name: 'fixture-provider', version: '1.0.0' }));
+  fs.writeFileSync(path.join(loose, 'mailbridge-plugin.json'), JSON.stringify({ apiVersion: 1, id: 'custom-provider', version: '1.0.0', type: 'provider', entrypoint: 'index.js', failurePolicy: 'fail-closed', config: {}, secrets: [] }));
+  const manager = require('../lib/plugin-manager').createPluginManager({ pluginDirectory, lockfilePath: path.join(root, 'data', 'plugins.lock.json') });
+  manager.disable('custom-provider');
+  const answers = { 'Outbound provider': 'community', 'Exact npm package/version for provider plugin': 'fixture-provider@1.0.0' };
+  await assert.rejects(answerSetup(root, answers), /verified npm release/);
+  assert.equal(manager.loadLockfile().plugins['custom-provider'].enabled, false);
+  assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), original);
+});
+
+test('a stale setup cannot overwrite settings saved while it was prompting', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mailbridge-setup-stale-'));
+  t.after(() => removePluginFixture(root));
+  await answerSetup(root);
+  const file = path.join(root, 'data', 'plugins.config.json');
+  const newer = '{"another-plugin":{"REGION":"new"}}\n';
+  const setup = setupWithPluginFixture(t, { id: 'reputation-scanner', type: 'scanner' });
+  const answers = {
+    'Enable Spamhaus plugin': 'yes', 'Exact npm package/version for Spamhaus': 'fixture-scanner@1.0.0',
+    'Fallback outbound From address': () => { fs.writeFileSync(file, newer); return ''; }
+  };
+  await assert.rejects(answerSetup(root, answers, { setup }), /settings changed|configuration changed/i);
+  assert.equal(fs.readFileSync(file, 'utf8'), newer);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(root, 'data', 'plugins.lock.json'))).plugins['reputation-scanner'].enabled, false);
+});
+
+test('setup rechecks an existing selected provider before publishing settings', async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mailbridge-setup-provider-disabled-'));
+  t.after(() => removePluginFixture(root));
+  const setup = setupWithPluginFixture(t, { id: 'custom-provider', type: 'provider' });
+  await answerSetup(root, { 'Outbound provider': 'community', 'Exact npm package/version for provider plugin': 'fixture-provider@1.0.0' }, { setup });
+  const data = path.join(root, 'data');
+  const manager = require('../lib/plugin-manager').createPluginManager({ pluginDirectory: path.join(data, 'plugins'), lockfilePath: path.join(data, 'plugins.lock.json'), strict: true });
+  const env = fs.readFileSync(path.join(root, '.env'), 'utf8');
+  const answers = { 'Public Mailbridge hostname': 'new.example.test', 'Fallback outbound From address': () => { manager.disable('custom-provider'); return ''; } };
+  await assert.rejects(answerSetup(root, answers, { setup }), /provider.*disabled|provider.*unavailable/i);
+  assert.equal(fs.readFileSync(path.join(root, '.env'), 'utf8'), env);
+  assert.equal(manager.loadLockfile().plugins['custom-provider'].enabled, false);
 });
 
 test('legacy setup keeps linked configuration paths while updating their existing targets', async t => {

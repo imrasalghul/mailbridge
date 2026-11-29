@@ -6,8 +6,10 @@ const { spawn } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
 const readline = require('node:readline/promises');
+const { isDeepStrictEqual } = require('node:util');
 const { parse: parseEnv } = require('dotenv');
 const { createPluginManager, assertExactPackageSpecifier } = require('../lib/plugin-manager');
+const { pluginEnvironment, pluginEnvironmentKey, loadPluginConfig } = require('../lib/plugin-environment');
 const { readOptionalFile, writeFileAtomic } = require('../lib/atomic-files');
 const { getCompatibility, booleanSetting } = require('../lib/compatibility');
 
@@ -386,9 +388,27 @@ async function runSetup({
       ? (usesCustomPrivateKey ? { publicKey: publicKeyFromPrivateFile(activePrivateKeyPath, readOptions) } : loadKeyPair(activePrivateKeyPath, publicKeyPath, readOptions))
       : null;
     const selectedPlugins = [];
-    const pluginConfigurationContents = readOptionalFile(pluginConfigPath, 'utf8', readOptions);
-    const pluginConfiguration = pluginConfigurationContents === undefined ? {} : JSON.parse(pluginConfigurationContents);
+    const pluginReadOptions = {
+      strict: true,
+      allowSymlinks: !compatibility.strictFileReads && !compatibility.pluginStrict
+    };
+    const originalPluginConfig = loadPluginConfig(pluginConfigPath, pluginReadOptions);
+    const pluginConfiguration = structuredClone(originalPluginConfig);
+    let requiredProvider;
     const pluginSecretEnvironment = Object.fromEntries(Object.entries(existingEnv).filter(([name]) => /^MAILBRIDGE_PLUGIN_/.test(name) && !['MAILBRIDGE_PLUGIN_DIR', 'MAILBRIDGE_PLUGIN_LOCKFILE', 'MAILBRIDGE_PLUGIN_CONFIG_FILE'].includes(name)));
+    const validatePlugin = manifest => pluginEnvironment(manifest, {
+      strict: compatibility.pluginStrict,
+      config: pluginConfiguration,
+      env: { ...existingEnv, ...pluginSecretEnvironment }
+    });
+    const getOrInstall = specifier => {
+      // A previous setup may already have installed this candidate before configuration failed.
+      const candidate = pluginManager.status({ verifyManaged: true }).find(entry =>
+        !entry.enabled && entry.package && `${entry.package}@${entry.version}` === specifier);
+      if (candidate?.error) throw new Error(`Cannot configure ${candidate.id}: ${candidate.error}`);
+      if (candidate && !candidate.npmRelease) throw new Error(`Upgrade ${candidate.id} to a verified npm release before selecting it in setup`);
+      return candidate || pluginManager.install(specifier);
+    };
     const promptPluginSchema = async (installed) => {
       const fields = installed.manifest.config;
       const names = Array.isArray(fields) ? fields : Object.keys(fields || {});
@@ -400,39 +420,43 @@ async function runSetup({
       if (names.length) pluginConfiguration[installed.manifest.id] = values;
       const secretFields = installed.manifest.secrets;
       const secretNames = Array.isArray(secretFields) ? secretFields : Object.keys(secretFields || {});
-      const prefix = `MAILBRIDGE_PLUGIN_${installed.manifest.id.toUpperCase().replace(/-/g, '_')}_`;
-      for (const name of secretNames) pluginSecretEnvironment[`${prefix}${name}`] = await ask(`${installed.manifest.id} ${name} (secret; blank keeps existing)`, '') || pluginSecretEnvironment[`${prefix}${name}`] || '';
+      for (const name of secretNames) {
+        const key = pluginEnvironmentKey(installed.manifest.id, name);
+        const answer = await ask(`${installed.manifest.id} ${name} (secret, blank keeps existing)`);
+        if (answer) pluginSecretEnvironment[key] = answer;
+      }
+      validatePlugin(installed.manifest);
+      selectedPlugins.push({ id: installed.manifest.id, npmRelease: installed.npmRelease });
     };
     const installSelectedPlugin = async (label, defaultSpecifier) => {
       if (!await askBoolean(`Enable ${label} plugin`, false)) return;
       const specifier = assertExactPackageSpecifier(await ask(`Exact npm package/version for ${label}`, defaultSpecifier));
-      const installed = pluginManager.install(specifier);
+      const installed = getOrInstall(specifier);
       await promptPluginSchema(installed);
-      selectedPlugins.push(installed.manifest.id);
     };
     await installSelectedPlugin('Spamhaus', '');
     await installSelectedPlugin('Codex AI scanning', '');
     if (['sendgrid', 'resend', 'mailgun'].includes(upstreamProvider) && !installedProviders.includes(upstreamProvider)) {
       const pluginName = upstreamProvider[0].toUpperCase() + upstreamProvider.slice(1);
       const providerSpecifier = assertExactPackageSpecifier(await ask(`Exact npm package/version for ${pluginName}`));
-      const installed = pluginManager.install(providerSpecifier);
+      const installed = getOrInstall(providerSpecifier);
       if (installed.manifest.type !== 'provider' || installed.manifest.id !== upstreamProvider) throw new Error(`${providerSpecifier} does not declare the requested ${upstreamProvider} provider`);
       await promptPluginSchema(installed);
       upstreamProvider = installed.manifest.id;
-      selectedPlugins.push(installed.manifest.id);
     } else if (upstreamProvider === 'community') {
       const specifier = assertExactPackageSpecifier(await ask('Exact npm package/version for provider plugin'));
-      const installed = pluginManager.install(specifier);
+      const installed = getOrInstall(specifier);
       if (installed.manifest.type !== 'provider') throw new Error(`${specifier} is not a provider plugin`);
       await promptPluginSchema(installed);
       upstreamProvider = installed.manifest.id;
-      selectedPlugins.push(installed.manifest.id);
+    } else if (installedProviders.includes(upstreamProvider) && upstreamProvider !== 'cloudflare') {
+      requiredProvider = upstreamProvider;
+      validatePlugin(pluginManager.find(upstreamProvider).manifest);
     }
     while (await askBoolean('Install an additional community plugin', false)) {
       const specifier = assertExactPackageSpecifier(await ask('Exact npm package/version for community plugin'));
-      const installed = pluginManager.install(specifier);
+      const installed = getOrInstall(specifier);
       await promptPluginSchema(installed);
-      selectedPlugins.push(installed.manifest.id);
     }
     const relayFrom = await ask('Fallback outbound From address', existingEnv.RELAY_FROM_FALLBACK || `postmaster@${hostname}`);
     const workerSendUrl = upstreamProvider === 'cloudflare' ? await ask('Deployed Worker send URL', existingEnv.CLOUDFLARE_SEND_WORKER_URL || '') : '';
@@ -470,26 +494,28 @@ async function runSetup({
       cloudflareSendSecret: existingEnv.CLOUDFLARE_SEND_WEBHOOK_SECRET || existingEnv.WEBHOOK_SECRET,
       publicKey: activeKeys?.publicKey || ''
     });
-    const keys = activeKeys || createOrLoadKeyPair(keyDirectory, readOptions);
-    artifacts.publicKey = keys.publicKey;
-    if (usesCustomPrivateKey) {
-      fs.mkdirSync(keyDirectory, { recursive: true, mode: 0o700 });
-      writeFileAtomic(publicKeyPath, keys.publicKey, 0o644, writeOptions);
-    }
-    fs.mkdirSync(path.dirname(pluginConfigPath), { recursive: true, mode: 0o700 });
-    writeFileAtomic(pluginConfigPath, `${JSON.stringify(pluginConfiguration, null, 2)}\n`, 0o644, writeOptions);
-    fs.mkdirSync(queueDirectory, { recursive: true, mode: 0o700 });
-    writeFileAtomic(targets[0], artifacts.envText, 0o600, writeOptions);
-    writeFileAtomic(targets[1], artifacts.wranglerText, 0o600, writeOptions);
-    if (compatibility.pluginStrict && readOptionalFile(activePluginLockfile, 'utf8', readOptions) === undefined) {
-      fs.mkdirSync(path.dirname(activePluginLockfile), { recursive: true, mode: 0o750 });
-      writeFileAtomic(activePluginLockfile, `${JSON.stringify({ apiVersion: 1, plugins: {} }, null, 2)}\n`, 0o644, writeOptions);
-    }
-    for (const id of new Set(selectedPlugins)) pluginManager.enable(id);
+    const saveConfiguration = () => {
+      const environmentChanged = targets.some((file, index) => readOptionalFile(file, 'utf8', readOptions) !== existingContents[index]);
+      if (environmentChanged || !isDeepStrictEqual(loadPluginConfig(pluginConfigPath, pluginReadOptions), originalPluginConfig)) {
+        throw new Error('Configuration changed while setup was running. Rerun setup to use the latest settings.');
+      }
+      const keys = activeKeys || createOrLoadKeyPair(keyDirectory, readOptions);
+      artifacts.publicKey = keys.publicKey;
+      if (usesCustomPrivateKey) {
+        fs.mkdirSync(keyDirectory, { recursive: true, mode: 0o700 });
+        writeFileAtomic(publicKeyPath, keys.publicKey, 0o644, writeOptions);
+      }
+      fs.mkdirSync(path.dirname(pluginConfigPath), { recursive: true, mode: 0o700 });
+      writeFileAtomic(pluginConfigPath, `${JSON.stringify(pluginConfiguration, null, 2)}\n`, 0o644, writeOptions);
+      fs.mkdirSync(queueDirectory, { recursive: true, mode: 0o700 });
+      writeFileAtomic(targets[0], artifacts.envText, 0o600, writeOptions);
+      writeFileAtomic(targets[1], artifacts.wranglerText, 0o600, writeOptions);
+    };
+    pluginManager.enableConfigured(selectedPlugins, { validateManifest: validatePlugin, requiredProvider, beforeEnable: saveConfiguration });
 
     const npxCommand = systemMode ? '/opt/mailbridge/node/bin/npx' : 'npx';
     output.write(`\nConfiguration generated. Secrets were written to ${envFileName}.\n`);
-    if (selectedPlugins.length) output.write(`Installed plugins: ${selectedPlugins.join(', ')}\n`);
+    if (selectedPlugins.length) output.write(`Enabled plugins: ${selectedPlugins.map(plugin => plugin.id).join(', ')}\n`);
     const deployAutomatically = await askBoolean('Deploy the Cloudflare Worker automatically now', false);
     if (deployAutomatically) {
       try {
