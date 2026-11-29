@@ -138,9 +138,11 @@ test('without MAILBRIDGE_KEEP_FAILED the earlier behavior is unchanged: dropped 
 
 test('an existing queue database gains the parking columns and keeps its rows', async t => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'mailbridge-park-migrate-'));
-  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const db = new sqlite3.Database(path.join(root, 'secrets.db'));
-  t.after(() => close(db));
+  t.after(async () => {
+    await close(db);
+    fs.rmSync(root, { recursive: true, force: true });
+  });
   await run(db, `CREATE TABLE queue_items (id TEXT PRIMARY KEY, file_name TEXT NOT NULL, per_message_secret TEXT NOT NULL,
     target TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, last_attempt_at TEXT,
     sender_hash TEXT, recipient_hash TEXT, source_ip_hash TEXT, sender_domain TEXT, request_id TEXT)`);
