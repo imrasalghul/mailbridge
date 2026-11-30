@@ -1,6 +1,8 @@
 name: PR Build
 
 on:
+  push:
+    branches: [feat/rust-rewrite]
   pull_request:
   workflow_dispatch:
 
