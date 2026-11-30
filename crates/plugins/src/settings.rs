@@ -1,6 +1,6 @@
 //! Plugin host settings and the trusted read-only registry helper.
 
-use crate::{Entry, PluginError, Scope};
+use crate::{Entry, InspectionScope, PluginError};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -252,7 +252,7 @@ impl Settings {
 
     pub(crate) async fn inspect(
         self: &Arc<Self>,
-        scope: Scope<'_>,
+        scope: &InspectionScope,
         closing: watch::Receiver<bool>,
     ) -> Result<Vec<Entry>, PluginError> {
         let settings = self.clone();
@@ -264,9 +264,7 @@ impl Settings {
         }
         self.helper_request(&json!({
             "strict": self.strict, "pluginDirectory":self.directory, "lockfilePath":self.registry,
-            "configFile":self.config, "legacyConfig":self.legacy_config, "scope":match scope {
-                Scope::All => json!("all"), Scope::Inbound => json!("inbound"), Scope::Provider(id) => json!({"provider":id})
-            }
+            "configFile":self.config, "legacyConfig":self.legacy_config, "scope":scope
         }),Some(closing)).await
     }
 

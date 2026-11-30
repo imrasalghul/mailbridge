@@ -16,10 +16,10 @@ use std::{
     path::{Path, PathBuf},
     sync::Arc,
 };
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, oneshot, watch};
 
 /// A host-generated failure, with provider metadata for delivery and retry auditing.
-#[derive(thiserror::Error, Debug)]
+#[derive(thiserror::Error, Clone, Debug)]
 #[error("{message}")]
 pub struct PluginError {
     /// Stable execution health code.
@@ -90,12 +90,40 @@ pub enum Scope<'a> {
     Provider(&'a str),
 }
 
+// The registry helper uses these same scope names. A shared inspection must
+// resolve exactly the settings requested by its callers.
+#[derive(Clone, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "camelCase")]
+enum InspectionScope {
+    All,
+    Inbound,
+    Provider(String),
+}
+
+impl From<Scope<'_>> for InspectionScope {
+    fn from(scope: Scope<'_>) -> Self {
+        match scope {
+            Scope::All => Self::All,
+            Scope::Inbound => Self::Inbound,
+            Scope::Provider(id) => Self::Provider(id.into()),
+        }
+    }
+}
+
+type InspectionResult = Result<Arc<[Arc<Entry>]>, PluginError>;
+
+#[derive(Default)]
+struct Inspector {
+    running: Mutex<()>,
+    pending: Mutex<HashMap<InspectionScope, Vec<oneshot::Sender<InspectionResult>>>>,
+}
+
 /// Shared plugin executor and registry reader.
 #[derive(Clone)]
 pub struct Plugins {
     settings: Arc<Settings>,
     executor: Arc<Executor>,
-    inspection: Arc<Mutex<()>>,
+    inspection: Arc<Inspector>,
     closing: watch::Sender<bool>,
 }
 
@@ -103,7 +131,7 @@ pub struct Plugins {
 #[derive(Clone)]
 pub struct Snapshot {
     host: Plugins,
-    entries: Vec<Arc<Entry>>,
+    entries: Arc<[Arc<Entry>]>,
 }
 
 /// Publicly safe readiness information. Credentials and plugin output are omitted.
@@ -152,24 +180,59 @@ impl Plugins {
         Ok(Self {
             executor: Arc::new(Executor::new(settings.clone())),
             settings,
-            inspection: Arc::new(Mutex::new(())),
+            inspection: Arc::default(),
             closing: watch::channel(false).0,
         })
     }
 
     /// Inspect enabled releases, retaining their immutable locations through the entire operation.
     pub async fn snapshot(&self, scope: Scope<'_>) -> Result<Snapshot, PluginError> {
-        let mut signal = self.closing.subscribe();
-        let _inspection = tokio::select! {
-            biased;
-            _ = signal.wait_for(|closed|*closed) => return Err(settings::unavailable()),
-            guard = self.inspection.lock() => guard,
-        };
-        let entries = self.settings.inspect(scope, signal).await?;
+        if *self.closing.borrow() {
+            return Err(settings::unavailable());
+        }
+        let scope = InspectionScope::from(scope);
+        let (reply, result) = oneshot::channel();
+        {
+            let mut pending = self.inspection.pending.lock().await;
+            let requests = pending.entry(scope.clone()).or_default();
+            requests.push(reply);
+            if requests.len() == 1 {
+                let host = self.clone();
+                tokio::spawn(async move { host.inspect_pending(scope).await });
+            }
+        }
         Ok(Snapshot {
             host: self.clone(),
-            entries: entries.into_iter().map(Arc::new).collect(),
+            entries: result.await.map_err(|_| settings::unavailable())??,
         })
+    }
+
+    async fn inspect_pending(&self, scope: InspectionScope) {
+        let _running = self.inspection.running.lock().await;
+        // Detach the batch before reading. Requests arriving during a scan
+        // share the following one, so no caller observes a pre-request scan.
+        let replies = self
+            .inspection
+            .pending
+            .lock()
+            .await
+            .remove(&scope)
+            .unwrap_or_default();
+        if replies.iter().all(oneshot::Sender::is_closed) {
+            return;
+        }
+        let signal = self.closing.subscribe();
+        let result = if *signal.borrow() {
+            Err(settings::unavailable())
+        } else {
+            self.settings
+                .inspect(&scope, signal)
+                .await
+                .map(|entries| entries.into_iter().map(Arc::new).collect())
+        };
+        for reply in replies {
+            let _ = reply.send(result.clone());
+        }
     }
 
     /// Inspect all registered releases and evaluate required provider and inbound readiness.
@@ -233,7 +296,7 @@ impl Plugins {
     pub async fn shutdown(&self) {
         self.closing.send_replace(true);
         tokio::join!(self.executor.close(), async {
-            drop(self.inspection.lock().await)
+            drop(self.inspection.running.lock().await)
         });
     }
 }
