@@ -48,7 +48,9 @@ impl Fixture {
             .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."));
         let output = Command::new("node")
             .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/interop.cjs"))
-            .arg(fs::canonicalize(reference).unwrap())
+            // Node resolves the reference module itself. A Windows verbatim
+            // path from canonicalize is not a portable CommonJS module name.
+            .arg(std::path::absolute(reference).unwrap())
             .arg(self.path())
             .arg(action)
             .output()
