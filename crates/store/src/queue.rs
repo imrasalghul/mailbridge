@@ -1,12 +1,12 @@
 use crate::audit::text_field;
 use crate::crypto::decode_base64;
-use crate::{Error, Result, Store, checked_file, connect, timestamp};
+use crate::{Error, InboundReceipt, QueueBody, Result, Store, checked_file, connect, timestamp};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{TimeDelta, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
-    fs,
+    fs::{self, File, TryLockError},
     io::{self, Write},
     path::Path,
 };
@@ -78,7 +78,11 @@ pub(crate) fn init(db: &mut Connection) -> Result<()> {
         target TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL,
         last_attempt_at TEXT, sender_hash TEXT, recipient_hash TEXT, source_ip_hash TEXT,
         sender_domain TEXT, request_id TEXT);
-        CREATE INDEX IF NOT EXISTS idx_queue_items_created_at ON queue_items(created_at);",
+        CREATE INDEX IF NOT EXISTS idx_queue_items_created_at ON queue_items(created_at);
+        CREATE TABLE IF NOT EXISTS relay_enqueue_batches (
+            id TEXT PRIMARY KEY, recipients INTEGER NOT NULL);
+        CREATE TABLE IF NOT EXISTS inbound_queue_receipts (
+            id TEXT PRIMARY KEY, fingerprint TEXT NOT NULL, queue_id TEXT NOT NULL);",
     )?;
     let columns: Vec<String> = tx
         .prepare("PRAGMA table_info(queue_items)")?
@@ -119,6 +123,16 @@ fn plugin_details(result: &Value) -> Value {
     json!({"pluginId":text_field(result,"pluginId"),"pluginVersion":text_field(result,"pluginVersion")})
 }
 
+struct QueueFile {
+    id: String,
+    file_name: String,
+    secret: String,
+}
+
+fn relay_file_name(batch: Uuid, index: usize) -> String {
+    format!("mailbridge-relay-{batch}-{index}.eml")
+}
+
 impl Store {
     pub fn enqueue(
         &self,
@@ -128,13 +142,7 @@ impl Store {
         target: &str,
         context: &Value,
     ) -> Result<String> {
-        self.enqueue_raw(
-            from,
-            to,
-            json!({"encoding":"base64","value":STANDARD.encode(raw)}),
-            target,
-            context,
-        )
+        self.enqueue_raw(from, to, QueueBody::Binary(raw), target, context, None)
     }
     pub fn enqueue_text(
         &self,
@@ -144,21 +152,26 @@ impl Store {
         target: &str,
         context: &Value,
     ) -> Result<String> {
-        self.enqueue_raw(
-            from,
-            to,
-            json!({"encoding":"utf8","value":raw}),
-            target,
-            context,
-        )
+        self.enqueue_raw(from, to, QueueBody::Text(raw), target, context, None)
+    }
+    pub fn enqueue_inbound(
+        &self,
+        from: &str,
+        to: &str,
+        raw: QueueBody<'_>,
+        context: &Value,
+        receipt: Option<&InboundReceipt>,
+    ) -> Result<String> {
+        self.enqueue_raw(from, to, raw, "local_mail", context, receipt)
     }
     fn enqueue_raw(
         &self,
         from: &str,
         to: &str,
-        raw: Value,
+        raw: QueueBody<'_>,
         target: &str,
         context: &Value,
+        receipt: Option<&InboundReceipt>,
     ) -> Result<String> {
         let id = text_field(context, "queueId")
             .map(str::to_owned)
@@ -166,6 +179,10 @@ impl Store {
         let migrated = context["migratedFromLegacy"].as_bool().unwrap_or(false);
         let file_name = format!("{id}.eml");
         let path = checked_file(&self.queue_dir, &file_name)?;
+        let raw = match raw {
+            QueueBody::Binary(bytes) => json!({"encoding":"base64","value":STANDARD.encode(bytes)}),
+            QueueBody::Text(text) => json!({"encoding":"utf8","value":text}),
+        };
         let payload = json!({"envelopeFrom":from,"envelopeTo":to,"raw":raw,"target":target});
         let (secret, ciphertext) = self.crypto.encrypt(&id, &payload)?;
         // Stage large messages before taking the queue write lock.
@@ -174,6 +191,11 @@ impl Store {
         tmp.as_file().sync_all()?;
         let mut db = connect(&self.secrets_path)?;
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(receipt) = receipt
+            && let Some(prior) = self.mark_inbound_enqueue(&tx, receipt, &id)?
+        {
+            return Ok(prior);
+        }
         let prior: Option<(String, String)> = tx
             .query_row(
                 "SELECT file_name,per_message_secret FROM queue_items WHERE id=?",
@@ -192,6 +214,30 @@ impl Store {
             }
             return Err(Error::Invalid(format!("Queue item {id} already exists")));
         }
+        let file = QueueFile {
+            id,
+            file_name,
+            secret,
+        };
+        let event = self.insert_queue_row(&tx, &file, from, to, target, context)?;
+        // Only publish the row after the complete ciphertext and directory entry are durable.
+        tmp.persist(&path).map_err(|e| e.error)?;
+        #[cfg(unix)]
+        File::open(&self.queue_dir)?.sync_all()?;
+        tx.commit()?;
+        self.best_effort_audit(&event);
+        Ok(file.id)
+    }
+
+    fn insert_queue_row(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        file: &QueueFile,
+        from: &str,
+        to: &str,
+        target: &str,
+        context: &Value,
+    ) -> Result<Value> {
         let sender_hash = text_field(context, "senderHash")
             .map(str::to_owned)
             .or_else(|| self.email_hash("email", from));
@@ -205,18 +251,161 @@ impl Store {
             .map(str::to_owned)
             .unwrap_or_else(|| timestamp(Utc::now()));
         tx.execute("INSERT INTO queue_items(id,file_name,per_message_secret,target,attempts,created_at,last_attempt_at,sender_hash,recipient_hash,source_ip_hash,sender_domain,request_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            params![id,file_name,secret,target,context["attempts"].as_i64().unwrap_or(0),created,text_field(context,"lastAttemptAt"),sender_hash,recipient_hash,source_hash,text_field(context,"senderDomain"),text_field(context,"requestId")])?;
-        // Only publish the row after the complete ciphertext and directory entry are durable.
-        tmp.persist(&path).map_err(|e| e.error)?;
-        #[cfg(unix)]
-        fs::File::open(&self.queue_dir)?.sync_all()?;
-        tx.commit()?;
-        self.best_effort_audit(&json!({"queueId":id,"requestId":text_field(context,"requestId"),
+            params![file.id,file.file_name,file.secret,target,context["attempts"].as_i64().unwrap_or(0),created,text_field(context,"lastAttemptAt"),sender_hash,recipient_hash,source_hash,text_field(context,"senderDomain"),text_field(context,"requestId")])?;
+        Ok(
+            json!({"queueId":file.id,"requestId":text_field(context,"requestId"),
             "eventType":"queued","direction":text_field(context,"direction").unwrap_or_else(||direction(target)),
-            "target":target,"outcome":if migrated {"migrated"}else{"queued"},
+            "target":target,"outcome":if context["migratedFromLegacy"] == true {"migrated"} else {"queued"},
             "senderHash":sender_hash,"recipientHash":recipient_hash,"sourceIpHash":source_hash,
-            "senderDomain":text_field(context,"senderDomain"),"details":context["details"]}));
-        Ok(id)
+            "senderDomain":text_field(context,"senderDomain"),"details":context["details"]}),
+        )
+    }
+
+    fn queue_lock_file(&self, name: &str) -> Result<File> {
+        let mut opts = File::options();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        // Keep the lock on the queue volume even when only that subdirectory is shared.
+        Ok(opts.open(self.queue_dir.join(name))?)
+    }
+
+    /// Only one live Rust process may drain this queue. The OS releases the lock
+    /// on exit, including a crash. Producers and receipt writes stay independent.
+    pub fn try_lock_drain(&self) -> Result<Option<File>> {
+        let file = self.queue_lock_file(".mailbridge-drain.lock")?;
+        match file.try_lock() {
+            Ok(()) => Ok(Some(file)),
+            Err(TryLockError::WouldBlock) => Ok(None),
+            Err(TryLockError::Error(error)) => Err(error.into()),
+        }
+    }
+
+    /// Recovery owns the exclusive counterpart of the relay writer's shared lock.
+    /// A crash before COMMIT can leave ciphertext, but no committed recipient.
+    pub(crate) fn recover_relay_files(&self) -> Result<()> {
+        let guard = self.queue_lock_file(".mailbridge-relay-stage.lock")?;
+        guard.lock()?;
+        let db = connect(&self.secrets_path)?;
+        let batches = db
+            .prepare("SELECT id FROM relay_enqueue_batches")?
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for id in batches {
+            let batch = Uuid::try_parse(&id)
+                .map_err(|_| Error::Invalid("invalid relay batch ID".into()))?;
+            self.discard_relay_batch(&db, batch)?;
+        }
+        Ok(())
+    }
+
+    fn discard_relay_batch(&self, db: &Connection, batch: Uuid) -> Result<()> {
+        // Consult this database's durable reservation before unlinking anything.
+        // Committed files can never be mistaken for an incomplete transaction.
+        let count: Option<usize> = db
+            .query_row(
+                "SELECT recipients FROM relay_enqueue_batches WHERE id=?",
+                [batch.to_string()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(count) = count else {
+            return Ok(());
+        };
+        for index in 0..count {
+            let path = self.queue_dir.join(relay_file_name(batch, index));
+            match fs::remove_file(path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error.into()),
+                _ => {}
+            }
+        }
+        #[cfg(unix)]
+        File::open(&self.queue_dir)?.sync_all()?;
+        db.execute(
+            "DELETE FROM relay_enqueue_batches WHERE id=?",
+            [batch.to_string()],
+        )?;
+        Ok(())
+    }
+
+    /// Accept one SMTP DATA transaction. Node can read each recipient through its
+    /// normal queue row, but none is visible until every encrypted file is durable.
+    pub fn enqueue_relay(
+        &self,
+        from: &str,
+        recipients: &[String],
+        raw: &[u8],
+        target: &str,
+        context: &Value,
+    ) -> Result<()> {
+        let guard = self.queue_lock_file(".mailbridge-relay-stage.lock")?;
+        guard.lock_shared()?;
+        let batch = Uuid::new_v4();
+        let mut db = connect(&self.secrets_path)?;
+        db.execute(
+            "INSERT INTO relay_enqueue_batches(id, recipients) VALUES(?, ?)",
+            params![batch.to_string(), recipients.len()],
+        )?;
+        let result = (|| -> Result<Vec<Value>> {
+            let raw = json!({"encoding":"base64","value":STANDARD.encode(raw)});
+            let mut staged = Vec::with_capacity(recipients.len());
+            let mut pending_files = Vec::with_capacity(recipients.len());
+            for (index, to) in recipients.iter().enumerate() {
+                let id = Uuid::new_v4().to_string();
+                let file_name = relay_file_name(batch, index);
+                let payload =
+                    json!({"envelopeFrom":from,"envelopeTo":to,"raw":raw,"target":target});
+                let (secret, ciphertext) = self.crypto.encrypt(&id, &payload)?;
+                let mut opts = File::options();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+                let path = std::path::absolute(self.queue_dir.join(&file_name))?;
+                let mut output = opts.open(&path)?;
+                pending_files.push(tempfile::TempPath::try_from_path(path)?);
+                output.write_all(&ciphertext)?;
+                output.sync_all()?;
+                staged.push((
+                    QueueFile {
+                        id,
+                        file_name,
+                        secret,
+                    },
+                    to,
+                ));
+            }
+            #[cfg(unix)]
+            File::open(&self.queue_dir)?.sync_all()?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let mut events = Vec::with_capacity(staged.len());
+            for (file, to) in staged {
+                events.push(self.insert_queue_row(&tx, &file, from, to, target, context)?);
+            }
+            tx.execute(
+                "DELETE FROM relay_enqueue_batches WHERE id=?",
+                [batch.to_string()],
+            )?;
+            // Earlier errors unlink every staged file even if SQLite itself has
+            // become unavailable. From COMMIT onward, the durable batch record
+            // decides ownership if the commit outcome is uncertain.
+            for file in &mut pending_files {
+                file.disable_cleanup(true);
+            }
+            tx.commit()?;
+            Ok(events)
+        })();
+        let events = match result {
+            Ok(events) => events,
+            Err(error) => {
+                self.discard_relay_batch(&db, batch)?;
+                return Err(error);
+            }
+        };
+        drop(guard);
+        for event in events {
+            self.best_effort_audit(&event);
+        }
+        Ok(())
     }
 
     /// Active and due parked entries are processed as two batches. Each can stop after

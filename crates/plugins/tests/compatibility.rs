@@ -167,6 +167,32 @@ async fn ordered_middleware_preserves_binary_bytes_and_honors_rejections() {
 }
 
 #[tokio::test]
+async fn clipped_js_strings_survive_v1_middleware_until_the_utf8_delivery_boundary() {
+    let root = fixture();
+    install(root.path(), "middle", "middleware", "", "1", "fail-closed");
+    install(root.path(), "last", "middleware", "", "2", "fail-closed");
+    let host = host(root.path(), &[]);
+    let snapshot = host.snapshot(Scope::Inbound).await.unwrap();
+    for (to, expected_to, expected_raw) in [
+        ("clip-preview", "clip-preview", b"\xff".as_slice()),
+        ("chain-code-unit", "d83d", "�".as_bytes()),
+    ] {
+        let transformed = snapshot
+            .transform("request", "from", to, b"\xff", None)
+            .await
+            .unwrap();
+        assert_eq!(
+            transformed,
+            Transform::Continue {
+                from: "from".into(),
+                to: expected_to.into(),
+                raw: expected_raw.to_vec()
+            }
+        );
+    }
+}
+
+#[tokio::test]
 async fn provider_uses_envelope_and_binary_bytes_and_returns_classified_failures() {
     let temp = fixture();
     let data = temp.path();

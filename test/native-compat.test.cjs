@@ -3,7 +3,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { spawn, execFile } = require('node:child_process');
-const { randomBytes, generateKeyPairSync } = require('node:crypto');
+const { createHash, randomBytes, generateKeyPairSync } = require('node:crypto');
 const { once } = require('node:events');
 const fs = require('node:fs');
 const net = require('node:net');
@@ -103,11 +103,13 @@ test('Node → Rust → Node preserves encrypted mail, receipts and concurrent r
   fs.copyFileSync(path.join(repo, 'package.json'), path.join(root, 'package.json'));
 
   let rejectRecipient = 0;
+  let smtpRecipients = 0;
   let gate;
   const delivered = [];
   const smtp = new SMTPServer({
     disabledCommands: ['AUTH', 'STARTTLS'],
     onRcptTo(address, session, done) {
+      smtpRecipients++;
       const error = rejectRecipient ? Object.assign(new Error('Fixture rejection'), { responseCode: rejectRecipient }) : null;
       done(error);
     },
@@ -151,7 +153,9 @@ test('Node → Rust → Node preserves encrypted mail, receipts and concurrent r
     const closed = once(child, 'exit');
     child.kill(signal);
     const [code, killedBy] = await closed;
-    if (process.platform !== 'win32') {
+    if (signal === 'SIGKILL' && process.platform !== 'win32') {
+      assert.equal(killedBy, 'SIGKILL');
+    } else if (process.platform !== 'win32') {
       assert.equal(killedBy,null,'the backend ran its shutdown handler');
       assert.equal(code,0);
     }
@@ -331,4 +335,109 @@ test('Node → Rust → Node preserves encrypted mail, receipts and concurrent r
   }finally{await close(db);}
   assert.deepEqual(JSON.parse((await cli('delete',oldId,'--yes')).stdout),{id:oldId,status:'deleted'});
   assert.equal((await inspectQueue()).length,1);
+
+  await t.test('crash after SMTP acceptance and before receipt commit is recoverable at least once', async () => {
+    await stop();
+    await start(true);
+    const message = await encrypted();
+    const id = 'inbound/crash-after-accept';
+    const fingerprint = createHash('sha256').update(JSON.stringify(message)).digest('hex');
+    const identities = ['object:' + id, 'encrypted:' + fingerprint];
+    const receipts = new sqlite3.Database(path.join(dataDir, 'delivery-receipts.db'));
+    const audit = new sqlite3.Database(path.join(dataDir, 'mailbridge.db'));
+    const before = delivered.length;
+    const pending = () => all(receipts,
+      'SELECT status_code FROM delivery_receipts WHERE id IN (?, ?)', identities);
+    try {
+      const latest = await get(audit, 'SELECT max(id) AS id FROM audit_events');
+      gate = { arrived: rendezvous(), resume: rendezvous() };
+      const sending = post(message, id, true).then(() => 'response', () => 'disconnected');
+      assert.equal(await Promise.race([gate.arrived.promise.then(() => 'smtp'), sending]), 'smtp');
+      // The peer has the bytes. Block ONLY the receipt database so the gateway
+      // can still receive the final SMTP 250 and record its delivery audit.
+      await run(receipts, 'BEGIN IMMEDIATE');
+      try {
+        gate.resume.resolve();
+        gate = undefined;
+        const deadline = Date.now() + 4000;
+        while (!await get(audit, "SELECT id FROM audit_events WHERE id > ? AND event_type = 'delivered'", [latest.id])) {
+          assert.ok(Date.now() < deadline, 'the gateway must observe the final SMTP acknowledgement');
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+        assert.equal(delivered.length, before + 1);
+        assert.deepEqual(await pending(), [{status_code: null}, {status_code: null}]);
+        await stop('SIGKILL');
+        assert.equal(await sending, 'disconnected');
+      } finally {
+        await run(receipts, 'ROLLBACK');
+      }
+      await start(true);
+      assert.deepEqual(await post(message, id, true), [503, 'Delivery is already in progress']);
+      assert.equal(delivered.length, before + 1);
+      // Advance just these two persisted deadlines past their five-minute lease.
+      const expired = await run(receipts,
+        'UPDATE delivery_receipts SET lease_until = 0 WHERE id IN (?, ?) AND status_code IS NULL', identities);
+      assert.equal(expired.changes, 2);
+      assert.deepEqual(await post(message, id, true), [200, 'OK']);
+      assert.equal(delivered.length, before + 2);
+      for (const copy of delivered.slice(before)) checkBody(copy);
+      assert.deepEqual(await pending(), [{status_code: 200}, {status_code: 200}]);
+      await stop('SIGKILL');
+      await start(true);
+      assert.deepEqual(await post(message, id, true), [200, 'OK']);
+      assert.equal(delivered.length, before + 2, 'durable terminal receipts suppress subsequent replays');
+    } finally {
+      gate?.resume.resolve();
+      gate = undefined;
+      await Promise.all([close(receipts), close(audit)]);
+    }
+  });
+
+  await t.test('a committed inbound queue handoff survives a failed receipt write and restart', async () => {
+    const receipts = new sqlite3.Database(path.join(dataDir, 'delivery-receipts.db'));
+    const queue = new sqlite3.Database(secretsDbPath);
+    const queueIds = async () => (await all(queue, 'SELECT id FROM queue_items ORDER BY id')).map(row => row.id);
+    try {
+      for (const encryptedInput of [true, false]) {
+        const id = 'inbound/queue-receipt-' + encryptedInput;
+        const message = encryptedInput ? await encrypted() : {
+          from: 'user@example.test', to: 'rcpt@example.test', raw: 'Subject: queue receipt\r\n\r\nfixture'
+        };
+        const originalIds = await queueIds();
+        rejectRecipient = 451;
+        await run(receipts, `CREATE TRIGGER fail_queued_receipt BEFORE UPDATE OF status_code ON delivery_receipts
+          WHEN NEW.status_code = 202 BEGIN SELECT RAISE(FAIL, 'synthetic receipt write failure'); END`);
+        try {
+          assert.equal((await post(message, id, encryptedInput))[0], 503);
+        } finally {
+          await run(receipts, 'DROP TRIGGER fail_queued_receipt');
+        }
+        const newIds = (await queueIds()).filter(value => !originalIds.includes(value));
+        assert.equal(newIds.length, 1, 'the queue committed before the receipt write failed');
+        await stop('SIGKILL');
+        // Emptying the queue must not erase an already accepted handoff.
+        if (!encryptedInput) await cli('delete', newIds[0], '--yes');
+        const retained = await queueIds();
+        const fingerprint = createHash('sha256').update(JSON.stringify(message)).digest('hex');
+        const expired = await run(receipts,
+          'UPDATE delivery_receipts SET lease_until = 0 WHERE id IN (?, ?) AND status_code IS NULL',
+          ['object:' + id, 'encrypted:' + fingerprint]);
+        assert.ok(expired.changes >= 1);
+        rejectRecipient = 0;
+        await start(true);
+        const attempts = smtpRecipients;
+        const replayId = encryptedInput ? id + '-alias' : id;
+        assert.deepEqual(await post(message, replayId, encryptedInput), [202, 'Queued for later delivery']);
+        assert.equal(smtpRecipients, attempts, 'a saved queue handoff bypasses SMTP even when the target is healthy');
+        assert.deepEqual(await queueIds(), retained);
+        if (!encryptedInput) {
+          assert.deepEqual(await post(message, id + '-distinct'), [200, 'OK']);
+          assert.equal(smtpRecipients, attempts + 1, 'separate plaintext object IDs are independent');
+        }
+      }
+    } finally {
+      rejectRecipient = 0;
+      await Promise.all([close(receipts), close(queue)]);
+    }
+  });
 });

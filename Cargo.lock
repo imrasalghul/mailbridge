@@ -1297,6 +1297,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "mailbridge-js-json"
+version = "1.4.5"
+dependencies = [
+ "indexmap",
+ "ryu-js",
+ "serde",
+ "serde_bytes",
+ "serde_json",
+]
+
+[[package]]
 name = "mailbridge-keys"
 version = "1.4.5"
 dependencies = [
@@ -1315,8 +1326,10 @@ dependencies = [
  "anyhow",
  "chrono",
  "mailbridge-env",
+ "mailbridge-js-json",
  "nix",
  "serde",
+ "serde_bytes",
  "serde_json",
  "tempfile",
  "thiserror",
@@ -1347,12 +1360,10 @@ version = "1.4.5"
 dependencies = [
  "base64 0.22.1",
  "chrono",
- "indexmap",
  "mailbridge-env",
+ "mailbridge-js-json",
  "ring",
  "rusqlite",
- "ryu-js",
- "serde_bytes",
  "serde_json",
  "tempfile",
  "thiserror",

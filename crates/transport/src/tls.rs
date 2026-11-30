@@ -4,7 +4,12 @@ use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, Server
 use rustls::crypto::{ring, verify_tls12_signature, verify_tls13_signature};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime, pem::PemObject};
 use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, ServerConfig, SignatureScheme};
-use std::{fs::File, io::BufReader, sync::Arc};
+use std::{
+    borrow::Cow,
+    fs::{self, File},
+    io::BufReader,
+    sync::{Arc, LazyLock},
+};
 use tokio_rustls::{TlsAcceptor, TlsConnector, rustls};
 
 fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>, TransportError> {
@@ -16,6 +21,84 @@ fn certs(path: &str) -> Result<Vec<CertificateDer<'static>>, TransportError> {
         return Err(TransportError::temporary("expected a PEM certificate"));
     }
     Ok(chain)
+}
+
+// OpenSSL also accepts the historical X509 CERTIFICATE label. Keep the original
+// pairing so that a mismatched end marker still stops the trust bundle scan.
+fn openssl_ca_labels(pem: &[u8]) -> Cow<'_, [u8]> {
+    const LEGACY: &[u8] = b"X509 CERTIFICATE";
+    if !pem.windows(LEGACY.len()).any(|s| s == LEGACY) {
+        return Cow::Borrowed(pem);
+    }
+    let mut normalized = Vec::with_capacity(pem.len());
+    let mut expected_end: Option<&[u8]> = None;
+    for line in pem.split_inclusive(|b| matches!(*b, b'\r' | b'\n')) {
+        match line.trim_ascii_end() {
+            b"-----BEGIN X509 CERTIFICATE-----" => {
+                expected_end = Some(b"-----END X509 CERTIFICATE-----");
+                normalized.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n");
+            }
+            b"-----BEGIN CERTIFICATE-----" => {
+                expected_end = Some(b"-----END CERTIFICATE-----");
+                normalized.extend_from_slice(line);
+            }
+            marker if expected_end.is_some() && marker.starts_with(b"-----END ") => {
+                if expected_end.take() != Some(marker) {
+                    break;
+                }
+                normalized.extend_from_slice(b"-----END CERTIFICATE-----\n");
+            }
+            _ => normalized.extend_from_slice(line),
+        }
+    }
+    Cow::Owned(normalized)
+}
+
+// OpenSSL reads each PEM certificate in sequence. A malformed certificate
+// ends the scan, but certificates preceding it still contribute to trust.
+fn trust_bundle(pem: &[u8]) -> (Vec<CertificateDer<'static>>, bool) {
+    let mut certs = Vec::new();
+    let pem = openssl_ca_labels(pem);
+    for item in CertificateDer::pem_slice_iter(&pem) {
+        let Ok(cert) = item else {
+            return (certs, false);
+        };
+        if RootCertStore::empty().add(cert.as_ref().into()).is_err() {
+            return (certs, false);
+        }
+        certs.push(cert);
+    }
+    (certs, true)
+}
+
+static EXTRA_CA: LazyLock<Vec<CertificateDer<'static>>> = LazyLock::new(|| {
+    let Some(path) = std::env::var_os("NODE_EXTRA_CA_CERTS").filter(|p| !p.is_empty()) else {
+        return Vec::new();
+    };
+    let Ok(pem) = fs::read(path) else {
+        eprintln!("[TLS] Could not read NODE_EXTRA_CA_CERTS");
+        return Vec::new();
+    };
+    let (certs, complete) = trust_bundle(&pem);
+    if !complete {
+        eprintln!("[TLS] Stopped reading NODE_EXTRA_CA_CERTS at a malformed certificate");
+    }
+    certs
+});
+
+/// Capture the process startup setting before the application loads its dotenv file.
+pub fn load_extra_ca_certs() {
+    LazyLock::force(&EXTRA_CA);
+}
+
+/// Build HTTPS clients with normal peer verification and the startup extra roots.
+pub fn http_client_builder() -> Result<reqwest::ClientBuilder, TransportError> {
+    let mut builder = reqwest::Client::builder();
+    for cert in EXTRA_CA.iter() {
+        let root = reqwest::Certificate::from_der(cert).map_err(TransportError::temporary)?;
+        builder = builder.add_root_certificate(root);
+    }
+    Ok(builder)
 }
 
 pub(crate) fn acceptor(
@@ -98,12 +181,15 @@ impl ServerCertVerifier for UnverifiedPeer {
 
 pub(crate) fn connector(verify: bool, ca: Option<&str>) -> Result<TlsConnector, TransportError> {
     let mut roots = RootCertStore::empty();
-    if let Some(path) = ca {
-        for cert in certs(path)? {
-            roots.add(cert).map_err(TransportError::temporary)?;
-        }
+    let configured = ca
+        .map(fs::read)
+        .transpose()
+        .map_err(TransportError::temporary)?;
+    if let Some(pem) = configured.filter(|pem| !pem.is_empty()) {
+        roots.add_parsable_certificates(trust_bundle(&pem).0);
     } else if verify {
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        roots.add_parsable_certificates(EXTRA_CA.iter().cloned());
     }
     let builder = ClientConfig::builder_with_provider(Arc::new(ring::default_provider()))
         .with_safe_default_protocol_versions()

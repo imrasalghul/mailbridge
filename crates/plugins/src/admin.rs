@@ -146,7 +146,7 @@ pub async fn run_admin(args: &[String]) -> Result<()> {
             )
             .await;
         host.shutdown().await;
-        if !response.is_ok_and(|r| r["ok"] == true) {
+        if !response.is_ok_and(|r| r.value["ok"] == true) {
             bail!("Plugin health check failed")
         }
         println!(

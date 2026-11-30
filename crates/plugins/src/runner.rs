@@ -2,6 +2,7 @@
 
 use crate::{
     Entry, PluginError,
+    protocol::Reply,
     settings::{Settings, executable},
 };
 use serde::Serialize;
@@ -230,16 +231,16 @@ pub(crate) async fn run(
     e: &Entry,
     op: &str,
     request_id: &str,
-    payload: Value,
+    payload: impl Serialize,
     mut stopped: watch::Receiver<bool>,
-) -> Result<Value, PluginError> {
+) -> Result<Reply, PluginError> {
     #[derive(Serialize)]
     #[serde(rename_all = "camelCase")]
-    struct Request<'a> {
+    struct Request<'a, P> {
         api_version: u8,
         operation: &'a str,
         request_id: &'a str,
-        payload: Value,
+        payload: P,
     }
     let mut frame = serde_json::to_vec(&Request {
         api_version: 1,
@@ -337,10 +338,27 @@ pub(crate) async fn run(
     if lines.next().is_some() {
         return Err(invalid());
     }
-    let response: Value = serde_json::from_str(line).map_err(|_| invalid())?;
-    if response["requestId"].as_str() != Some(request_id) || (s.strict && !validate(&response, op))
-    {
+    let reply = Reply::parse(line, op, s.strict).map_err(|_| invalid())?;
+    let response = &reply.value;
+    if response["requestId"].as_str() != Some(request_id) || (s.strict && !validate(response, op)) {
         return Err(invalid());
     }
-    Ok(response)
+    Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strict_scan_only_requires_finite_numbers_in_validated_fields() {
+        let line = r#"{"ok":true,"result":{"spam":"0","score":1,"extra":1e400}}"#;
+        let reply = Reply::parse(line, "scan", true).unwrap();
+        assert!(validate(&reply.value, "scan"));
+
+        let line = r#"{"ok":true,"result":{"spam":"0","score":1e400}}"#;
+        let reply = Reply::parse(line, "scan", true).unwrap();
+        assert!(!validate(&reply.value, "scan"));
+        assert!(Reply::parse(r#"{"ok":true,"extra":01e400}"#, "scan", true).is_err());
+    }
 }

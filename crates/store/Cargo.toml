@@ -11,9 +11,7 @@ chrono = { version = "0.4", default-features = false, features = ["clock"] }
 mailbridge-env = { path = "../env" }
 ring = "0.17"
 rusqlite = { version = "0.37", features = ["bundled"] }
-ryu-js = "1"
-indexmap = { version = "2", features = ["serde"] }
-serde_bytes = "0.11"
+mailbridge-js-json = { path = "../js-json" }
 serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
 tempfile = "3"
 thiserror = "2"

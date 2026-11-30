@@ -7,6 +7,7 @@ use crate::{
 use anyhow::Result;
 use base64::{Engine, engine::general_purpose::STANDARD};
 use mailbridge_plugins::{Scope, Snapshot, Transform};
+use mailbridge_store::{InboundReceipt, QUEUED_RESPONSE, QueueBody};
 use mailbridge_transport::{RelayMessage, RelayReply};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -69,15 +70,16 @@ impl Bridge {
         to: String,
         raw: Vec<u8>,
         binary: bool,
-        target: String,
         context: Value,
+        receipt: Option<InboundReceipt>,
     ) -> Result<()> {
         database(&self.store, move |s| {
-            if binary {
-                s.enqueue(&from, &to, &raw, &target, &context)?;
+            let body = if binary {
+                QueueBody::Binary(&raw)
             } else {
-                s.enqueue_text(&from, &to, std::str::from_utf8(&raw)?, &target, &context)?;
-            }
+                QueueBody::Text(std::str::from_utf8(&raw)?)
+            };
+            s.enqueue_inbound(&from, &to, body, &context, receipt.as_ref())?;
             Ok(())
         })
         .await
@@ -110,7 +112,12 @@ impl Bridge {
             "details":{"stage":stage,"reason":selected["reason"],"score":selected["score"],"pluginId":selected["pluginId"],"pluginVersion":selected["pluginVersion"]}}))).await?;
         Ok(selected)
     }
-    pub async fn inbound(&self, mail: Mail, request_id: String) -> Result<Reply> {
+    pub async fn inbound(
+        &self,
+        mail: Mail,
+        request_id: String,
+        receipt: Option<InboundReceipt>,
+    ) -> Result<Reply> {
         let snapshot = self.plugins.snapshot(Scope::Inbound).await?;
         let ip = mail.source_ip.as_deref();
         let scans = snapshot
@@ -237,9 +244,8 @@ impl Bridge {
             }
             Err(_) => {
                 let binary = mail.binary && raw == annotated;
-                self.queued(from, to, raw, binary, "local_mail".into(), event)
-                    .await?;
-                Ok(Reply::new(202, "Queued for later delivery"))
+                self.queued(from, to, raw, binary, event, receipt).await?;
+                Ok(Reply::new(202, QUEUED_RESPONSE))
             }
         }
     }
@@ -338,20 +344,17 @@ impl Bridge {
                     "[SMTP Relay] sessionId={} {target} delivery error: {}",
                     message.session_id, e.message
                 ));
-                for rcpt in message.to {
-                    self.queued(
-                        message.from.clone(),
-                        rcpt.clone(),
-                        message.raw.clone(),
-                        true,
-                        target.clone(),
-                        common.clone(),
-                    )
-                    .await
-                    .map_err(|_| RelayReply {
-                        code: 451,
-                        message: "Unable to queue message".into(),
-                    })?;
+                let target = target.clone();
+                let recipients = database(&self.store, move |s| {
+                    s.enqueue_relay(&message.from, &message.to, &message.raw, &target, &common)?;
+                    Ok(message.to)
+                })
+                .await
+                .map_err(|_| RelayReply {
+                    code: 450,
+                    message: "Unable to queue message".into(),
+                })?;
+                for rcpt in recipients {
                     self.config.relay_log(&format!(
                         "[SMTP Relay] Queued recipient for retry sessionId={} to={rcpt}",
                         message.session_id
@@ -361,7 +364,13 @@ impl Bridge {
             }
         }
     }
-    pub async fn drain_queue(&self) -> Result<()> {
+    pub async fn drain_queue(&self, stopping: &tokio::sync::watch::Receiver<bool>) -> Result<()> {
+        let Some(drain_lock) = database(&self.store, |s| Ok(s.try_lock_drain()?)).await? else {
+            self.config
+                .verbose_log("[Queue] Another process is draining the queue");
+            return Ok(());
+        };
+        let drain_lock = Arc::new(drain_lock);
         let keep = self.config.keep_failed;
         let interval = self.config.parked_interval_ms;
         let max = self.config.max_attempts;
@@ -374,6 +383,9 @@ impl Bridge {
                 ));
             }
             for row in batch {
+                if *stopping.borrow() {
+                    return Ok(());
+                }
                 let item = row.clone();
                 let result = match database(&self.store, move |s| {
                     Ok(s.begin_retry(&item, max, keep)?)
@@ -410,11 +422,12 @@ impl Bridge {
                 match result {
                     Ok(v) => {
                         let id = row.id.clone();
+                        // The blocking acknowledgement can outlive its async caller
+                        // during shutdown. Keep ownership until deletion completes.
+                        let acknowledge = drain_lock.clone();
                         database(&self.store, move |s| {
-                            Ok(s.retry_delivered(
-                            &row,
-                            &json!({"pluginId":v["pluginId"],"pluginVersion":v["pluginVersion"]}),
-                        )?)
+                            let _lock = acknowledge;
+                            Ok(s.retry_delivered(&row, &v)?)
                         })
                         .await?;
                         self.config

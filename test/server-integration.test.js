@@ -27,6 +27,7 @@ function middlewareRecord(root, version, failurePolicy = 'fail-closed') {
       const { requestId, payload } = JSON.parse(line);
       const { label } = JSON.parse(process.env.MAILBRIDGE_PLUGIN_CONFIG_JSON);
       const result = { action: 'continue', rawEmail: 'X-Test-Release: ${version} ' + label + '\\r\\n' + payload.rawEmail };
+      if (payload.rawEmail.includes('clipped-preview')) result.reason = '😀'.slice(0, 1);
       process.stdout.write(JSON.stringify({ requestId, ok: true, result }) + '\\n');
       input.close();
     });
@@ -166,6 +167,12 @@ for (const profile of ['legacy', 'modern']) test(`running ${profile} backend pre
     assert.match(messages.at(-1).raw, /X-Test-Release: 1\.0\.0 old-setting/);
     assert.equal((await post(payload, 'next-release')).status, 200);
     assert.match(messages.at(-1).raw, /X-Test-Release: 2\.0\.0 new-setting/);
+    const preview = { ...payload, raw: payload.raw + ' clipped-preview' };
+    const count = messages.length;
+    assert.equal((await post(preview, 'clipped-plugin-reason')).status, 200);
+    assert.equal(messages.length, count + 1);
+    assert.match(messages.at(-1).raw, /X-Test-Release: 2\.0\.0 new-setting/);
+    assert.match(messages.at(-1).raw, /clipped-preview/);
     fs.writeFileSync(configPath, 'invalid JSON');
     assert.equal((await post(payload, 'invalid-required-config')).status, 503);
     writeRegistry(middlewareRecord(pluginsDir, '3.0.0', 'fail-open'));
