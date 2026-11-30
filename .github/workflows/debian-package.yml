@@ -10,6 +10,7 @@ on:
       - "package*.json"
       - "Cargo.*"
       - "crates/**"
+      - "plugins/**"
       - "src/**"
       - "packaging/**"
       - ".github/workflows/debian-package.yml"

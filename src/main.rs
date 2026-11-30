@@ -13,6 +13,7 @@ const HELP: &str = "Usage: mailbridge [run] COMMAND [arguments]
   queue retry ID|--all       Requeue one parked message or all parked messages
   queue delete ID --yes      Delete a queue item
   plugins [list]             List installed plugins
+  plugins bundled            List bundled Rust outbound providers
   plugins install|upgrade PACKAGE@VERSION
   plugins enable|disable|test|rollback|remove ID
   help                       Show this help";
@@ -64,6 +65,19 @@ fn run() -> Result<()> {
                 .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
                 .init();
             runtime()?.block_on(bridge::serve())
+        }
+        "provider-plugin" => {
+            let [id] = args.as_slice() else {
+                bail!("Expected one bundled provider ID")
+            };
+            if !mailbridge_providers::IDS.contains(&id.as_str()) {
+                bail!("Unknown bundled provider")
+            }
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?
+                .block_on(mailbridge_providers::serve_stdio(id))?;
+            Ok(())
         }
         "plugins" => {
             if args.iter().all(|arg| arg == "--system") {

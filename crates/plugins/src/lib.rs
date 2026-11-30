@@ -56,6 +56,9 @@ impl PluginError {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Entry {
+    // Only the host may select its own executable. Registry data cannot set this field.
+    #[serde(skip)]
+    bundled: Option<&'static str>,
     id: String,
     version: Option<String>,
     #[serde(rename = "type")]
@@ -73,6 +76,18 @@ struct Entry {
 }
 
 impl Entry {
+    fn execution_settings(&self) -> Result<&Value, PluginError> {
+        if self.bundled.is_some()
+            && let Some(reason) = &self.settings_error
+        {
+            return Err(self.error("PLUGIN_CONFIG", reason));
+        }
+        self.settings
+            .as_ref()
+            .filter(|_| self.settings_error.is_none())
+            .ok_or_else(|| self.error("PLUGIN_CONFIG", "has invalid or missing settings"))
+    }
+
     fn error(&self, code: &'static str, detail: &str) -> PluginError {
         let mut error = PluginError::new(code, format!("Plugin {} {detail}", self.id));
         error.plugin_id = Some(self.id.clone());
@@ -249,9 +264,12 @@ impl Plugins {
         let mut ready = true;
         let mut inbound_ready = true;
         let mut provider_ready = required_provider.is_none();
+        let bundled = required_provider.and_then(|id| self.settings.bundled_entry(id));
         let plugins = snapshot
             .entries
             .iter()
+            .map(AsRef::as_ref)
+            .chain(bundled.as_ref())
             .map(|e| {
                 let state = if !e.enabled {
                     "disabled"
@@ -348,9 +366,7 @@ impl Snapshot {
         request_id: String,
         payload: impl Serialize + Send + 'static,
     ) -> Result<Reply, PluginError> {
-        if entry.settings.is_none() || entry.settings_error.is_some() {
-            return Err(entry.error("PLUGIN_CONFIG", "has invalid or missing settings"));
-        }
+        entry.execution_settings()?;
         let mut reply = self
             .host
             .executor
@@ -496,7 +512,7 @@ impl Snapshot {
         let entry = self
             .entries
             .iter()
-            .find(|e| e.id == provider_id)
+            .find(|e| e.id == provider_id && e.bundled == mailbridge_providers::name(provider_id))
             .ok_or_else(|| {
                 PluginError::new(
                     "PLUGIN_UNAVAILABLE",

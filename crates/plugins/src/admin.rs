@@ -9,7 +9,7 @@ use std::{
 };
 use uuid::Uuid;
 
-const USAGE: &str = "Usage: mailbridge plugins [--system] list|enable ID|disable ID|test ID|install PACKAGE@VERSION|upgrade PACKAGE@VERSION|rollback ID|remove ID";
+const USAGE: &str = "Usage: mailbridge plugins [--system] list|bundled|enable ID|disable ID|test ID|install PACKAGE@VERSION|upgrade PACKAGE@VERSION|rollback ID|remove ID";
 
 fn strict_reads(env: &HashMap<String, String>) -> Result<bool> {
     let modern = match env
@@ -47,6 +47,13 @@ pub async fn run_admin(args: &[String]) -> Result<()> {
         .collect::<Vec<_>>();
     let (cmd, target) = match tokens.as_slice() {
         [] | ["list"] => ("list", None),
+        ["bundled"] => {
+            let providers: Vec<_> = mailbridge_providers::IDS.iter().map(|id| {
+                json!({"id":format!("bundled:{id}"),"type":"provider","version":mailbridge_providers::VERSION})
+            }).collect();
+            println!("{}", Value::Array(providers));
+            return Ok(());
+        }
         [
             c @ ("install" | "enable" | "disable" | "test" | "upgrade" | "rollback" | "remove"),
             v,
@@ -128,33 +135,42 @@ pub async fn run_admin(args: &[String]) -> Result<()> {
             "Cannot run a process-mode plugin health check as root. Run it as the Mailbridge service account."
         )
     }
-    let s = host.settings.clone();
-    let request = json!({"command":cmd,"target":target,"strict":s.strict,"pluginDirectory":s.directory,"lockfilePath":s.registry,"configFile":s.config});
-    let reply: Value = s.read_helper(&request).await?;
-    if let Some(error) = reply["error"].as_str() {
-        bail!("{error}")
-    }
-    if cmd == "test" {
-        let entry: Entry = serde_json::from_value(reply["result"].clone())?;
-        let response = host
-            .executor
-            .invoke(
-                Arc::new(entry),
-                "health",
-                Uuid::new_v4().to_string(),
-                json!({}),
-            )
-            .await;
-        host.shutdown().await;
-        if !response.is_ok_and(|r| r.value["ok"] == true) {
-            bail!("Plugin health check failed")
-        }
-        println!(
-            "{}",
-            json!({"id":target,"message":"Plugin health check passed"})
-        );
+    let s = &host.settings;
+    let entry = if cmd == "test"
+        && let Some(id) = target.filter(|v| v.starts_with("bundled:"))
+    {
+        let entry = s.bundled_entry(id).context("Unknown bundled provider")?;
+        entry.execution_settings()?;
+        entry
     } else {
-        println!("{}", reply.get("result").context("Missing plugin result")?);
+        let request = json!({"command":cmd,"target":target,"strict":s.strict,"pluginDirectory":s.directory,"lockfilePath":s.registry,"configFile":s.config});
+        let mut reply: Value = s.read_helper(&request).await?;
+        if let Some(error) = reply["error"].as_str() {
+            bail!("{error}")
+        }
+        let result = reply.get_mut("result").context("Missing plugin result")?;
+        if cmd != "test" {
+            println!("{result}");
+            return Ok(());
+        }
+        serde_json::from_value::<Entry>(result.take())?
+    };
+    let response = host
+        .executor
+        .invoke(
+            Arc::new(entry),
+            "health",
+            Uuid::new_v4().to_string(),
+            json!({}),
+        )
+        .await;
+    host.shutdown().await;
+    if !response.is_ok_and(|r| r.value["ok"] == true) {
+        bail!("Plugin health check failed")
     }
+    println!(
+        "{}",
+        json!({"id":target,"message":"Plugin health check passed"})
+    );
     Ok(())
 }

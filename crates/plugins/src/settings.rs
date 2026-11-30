@@ -31,6 +31,7 @@ pub(crate) struct Settings {
     pub memory_mb: usize,
     pub docker: bool,
     pub image: String,
+    pub native_image: Option<String>,
     pub network: String,
     helper: PathBuf,
     pub(crate) directory: PathBuf,
@@ -43,6 +44,20 @@ const DEFAULT_IMAGE: &str = "node:22.23.5-trixie-slim@sha256:f0960f8dc047f358e3f
 
 fn config_error(name: &str) -> PluginError {
     PluginError::new("PLUGIN_CONFIG", format!("invalid {name}"))
+}
+
+fn allowed_name(s: &str, chars: &str) -> bool {
+    s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || chars.contains(char::from(b)))
+}
+
+fn pinned_image(image: &str) -> bool {
+    image.split_once("@sha256:").is_some_and(|(name, hash)| {
+        allowed_name(name, "._:/-")
+            && hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+    })
 }
 
 fn helper_environment_key(key: &str) -> bool {
@@ -166,19 +181,14 @@ impl Settings {
             _ => return Err(config_error("MAILBRIDGE_PLUGIN_SANDBOX")),
         };
         let image = value("MAILBRIDGE_PLUGIN_DOCKER_IMAGE").unwrap_or(DEFAULT_IMAGE);
+        let native_image = value("MAILBRIDGE_NATIVE_PLUGIN_DOCKER_IMAGE");
         let network = value("MAILBRIDGE_PLUGIN_DOCKER_NETWORK").unwrap_or("none");
         if docker {
-            let allowed_name = |s: &str, chars: &str| {
-                s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || chars.contains(char::from(b)))
-            };
-            if !image.split_once("@sha256:").is_some_and(|(name, hash)| {
-                allowed_name(name, "._:/-")
-                    && hash.len() == 64
-                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
-            }) {
+            if !pinned_image(image) {
                 return Err(config_error("MAILBRIDGE_PLUGIN_DOCKER_IMAGE"));
+            }
+            if native_image.is_some_and(|image| !pinned_image(image)) {
+                return Err(config_error("MAILBRIDGE_NATIVE_PLUGIN_DOCKER_IMAGE"));
             }
             if !allowed_name(network, "_.-")
                 || matches!(network.to_ascii_lowercase().as_str(), "host" | "container")
@@ -234,6 +244,7 @@ impl Settings {
             )?,
             docker,
             image: image.into(),
+            native_image: native_image.map(str::to_owned),
             network: network.into(),
             directory,
             registry,
@@ -252,6 +263,38 @@ impl Settings {
             settings.legacy_config = config;
         }
         Ok(settings)
+    }
+
+    pub(super) fn bundled_entry(&self, target: &str) -> Option<Entry> {
+        let id = mailbridge_providers::name(target)?;
+        let settings = if self.docker && !cfg!(target_os = "linux") && self.native_image.is_none() {
+            Err(
+                "requires a digest-pinned MAILBRIDGE_NATIVE_PLUGIN_DOCKER_IMAGE on this platform"
+                    .to_owned(),
+            )
+        } else {
+            mailbridge_providers::settings(id, &self.env)
+        };
+        let (settings, settings_error) = match settings {
+            Ok(value) => (Some(value), None),
+            Err(error) => (None, Some(error)),
+        };
+        Some(Entry {
+            bundled: Some(id),
+            id: target.to_owned(),
+            version: Some(mailbridge_providers::VERSION.into()),
+            kind: Some("provider".into()),
+            enabled: true,
+            capabilities: None,
+            directory: None,
+            release_directory: None,
+            entrypoint: None,
+            failure_policy: None,
+            rank: None,
+            settings,
+            settings_error,
+            error: None,
+        })
     }
 
     fn empty_registry(&self) -> bool {
@@ -290,16 +333,23 @@ impl Settings {
         closing: watch::Receiver<bool>,
     ) -> Result<Vec<Entry>, PluginError> {
         let settings = self.clone();
-        if tokio::task::spawn_blocking(move || settings.empty_registry())
+        let empty = tokio::task::spawn_blocking(move || settings.empty_registry())
             .await
-            .map_err(|_| unavailable())?
+            .map_err(|_| unavailable())?;
+        let mut entries = if empty {
+            Vec::new()
+        } else {
+            self.helper_request(&json!({
+                "strict": self.strict, "pluginDirectory":self.directory, "lockfilePath":self.registry,
+                "configFile":self.config, "legacyConfig":self.legacy_config, "scope":scope
+            }),Some(closing)).await?
+        };
+        if let InspectionScope::Provider(target) = scope
+            && let Some(bundled) = self.bundled_entry(target)
         {
-            return Ok(Vec::new());
+            entries.push(bundled);
         }
-        self.helper_request(&json!({
-            "strict": self.strict, "pluginDirectory":self.directory, "lockfilePath":self.registry,
-            "configFile":self.config, "legacyConfig":self.legacy_config, "scope":scope
-        }),Some(closing)).await
+        Ok(entries)
     }
 
     pub(super) async fn read_helper<T: serde::de::DeserializeOwned>(

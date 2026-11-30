@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = [".", "crates/*"]
+members = [".", "crates/*", "plugins"]
 
 [package]
 name = "mailbridge"
@@ -20,6 +20,7 @@ httpdate = "1"
 mailbridge-env = { path = "crates/env" }
 mailbridge-keys = { path = "crates/keys" }
 mailbridge-plugins = { path = "crates/plugins" }
+mailbridge-providers = { path = "plugins" }
 mailbridge-setup = { path = "crates/setup" }
 mailbridge-store = { path = "crates/store" }
 mailbridge-transport = { path = "crates/transport" }

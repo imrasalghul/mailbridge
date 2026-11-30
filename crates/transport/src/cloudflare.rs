@@ -125,6 +125,27 @@ impl Cloudflare {
     }
 
     fn payload(&self, from: &str, to: &[String], raw: &[u8]) -> Value {
+        RelayMime {
+            provider: "cloudflare",
+            hostname: &self.hostname,
+            inject: self.inject,
+            fallback: &self.fallback,
+        }
+        .payload(from, to, raw)
+    }
+}
+
+/// Settings for translating an SMTP envelope and MIME body into provider fields.
+pub struct RelayMime<'a> {
+    pub provider: &'a str,
+    pub hostname: &'a str,
+    pub inject: bool,
+    pub fallback: &'a str,
+}
+
+impl RelayMime<'_> {
+    /// Limit every recipient field to the current SMTP transaction, including on retry.
+    pub fn payload(&self, from: &str, to: &[String], raw: &[u8]) -> Value {
         let msg = MessageParser::default().parse(raw);
         let msg = msg.as_ref();
         let sender = msg
@@ -142,13 +163,7 @@ impl Cloudflare {
             .and_then(|addr| addr.address())
             .filter(|v| !v.is_empty())
             .map(header_mailbox)
-            .unwrap_or_else(|| {
-                Cow::Borrowed(if from.is_empty() {
-                    &self.fallback
-                } else {
-                    from
-                })
-            });
+            .unwrap_or_else(|| Cow::Borrowed(if from.is_empty() { self.fallback } else { from }));
         let subject = msg
             .into_iter()
             .flat_map(|m| m.header_values(HeaderName::Subject))
@@ -193,14 +208,20 @@ impl Cloudflare {
         }
         let mut headers = Map::new();
         if self.inject {
-            headers.insert("X-Mailbridge-Relay".into(), json!("smtp-to-cloudflare"));
+            headers.insert(
+                "X-Mailbridge-Relay".into(),
+                json!(format!("smtp-to-{}", self.provider)),
+            );
             headers.insert(
                 "X-Mailbridge-Timestamp".into(),
                 json!(Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)),
             );
             headers.insert(
                 "X-Mailbridge-Received-Hop".into(),
-                json!(format!("by {} with smtp-to-cloudflare", self.hostname)),
+                json!(format!(
+                    "by {} with smtp-to-{}",
+                    self.hostname, self.provider
+                )),
             );
         }
         if let Some(message) = msg {
@@ -217,7 +238,9 @@ impl Cloudflare {
             html = rich;
             let attachments = attachments(message);
             if !attachments.is_empty() {
-                html = inline_images(&html, &attachments);
+                if self.provider == "cloudflare" {
+                    html = inline_images(&html, &attachments);
+                }
                 data["attachments"] = Value::Array(attachments);
             }
         }
