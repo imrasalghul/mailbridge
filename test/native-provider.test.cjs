@@ -25,9 +25,8 @@ const credentials = {
   MAILBRIDGE_PLUGIN_AZURE_ACCESS_KEY: Buffer.alloc(32, 1).toString('base64')
 };
 
-function fixture(t) {
+function fixture() {
   const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'mailbridge-providers-'));
-  t.after(() => fs.rmSync(cwd, { recursive: true, force: true }));
   const app = path.join(cwd, path.basename(binary));
   fs.copyFileSync(binary, app);
   const env = {
@@ -39,8 +38,9 @@ function fixture(t) {
 }
 
 test('bundled Rust provider catalog and health probes work without npm or Node on PATH', options, t => {
-  const {app, cwd, env} = fixture(t);
-  const cli = (...args) => execFileSync(app, args, {cwd, env:{...env, ...credentials}, encoding:'utf8'});
+  const {app, cwd, env} = fixture();
+  t.after(() => fs.rmSync(cwd, {recursive:true, force:true}));
+  const cli = (...args) => execFileSync(app, args, {cwd, env:{...env, ...credentials}, timeout:15000, encoding:'utf8'});
   assert.deepEqual(JSON.parse(cli('plugins', 'bundled')).map(e => e.id).sort(), ids.map(id => 'bundled:' + id).sort());
   // The host disallows process-mode administration probes under Unix root.
   if (process.getuid?.() !== 0) {
@@ -61,12 +61,21 @@ test('bundled Rust provider catalog and health probes work without npm or Node o
 });
 
 test('SMTP dispatches a blind Resend submission to Rust and queues each envelope recipient privately', options, async t => {
-  const {app, cwd, env} = fixture(t);
+  const {app, cwd, env} = fixture();
   const child = spawn(app, ['start'], {cwd, env:{...env, ...credentials,
     WEBHOOK_SECRET:'bridge-test', PORT:'0', SMTP_RELAY_PORT:'0', SMTP_RELAY_ENABLED:'true',
     SMTP_RELAY_REQUIRE_TLS:'false', SMTP_RELAY_ALLOW_INSECURE:'true', RELAY_UPSTREAM_PROVIDER:'bundled:resend'
   }, stdio:['ignore','pipe','pipe']});
   const exited = once(child, 'exit');
+  t.after(async () => {
+    try {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+      await exited;
+    } finally {
+      // Windows keeps the running executable and SQLite files open until exit.
+      fs.rmSync(cwd, {recursive:true, force:true, maxRetries:3, retryDelay:100});
+    }
+  });
   let output = '';
   const [httpPort, smtpPort] = await new Promise((resolve, reject) => {
     const append = chunk => {
@@ -78,7 +87,6 @@ test('SMTP dispatches a blind Resend submission to Rust and queues each envelope
     child.stdout.on('data',append); child.stderr.on('data',append);
     child.once('error',reject);
     exited.then(() => reject(Error('Gateway exited before readiness: '+output)),reject);
-    t.after(async () => { if (child.exitCode === null && child.signalCode === null) child.kill(); await exited; });
   });
   const status = async () => {
     const response = await fetch('http://127.0.0.1:'+httpPort+'/api/plugins/status',{headers:{'X-Webhook-Secret':'bridge-test'}});
