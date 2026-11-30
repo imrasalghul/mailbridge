@@ -1,5 +1,6 @@
 //! Pooled raw SMTP delivery to the configured local mail server.
 use crate::{TransportError, flag, optional, setting, tls, wire::Wire};
+use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::{net::TcpStream, sync::Semaphore, time::timeout};
@@ -40,6 +41,30 @@ fn socket_error(e: std::io::Error) -> TransportError {
         _ => "ECONNECTION",
     };
     TransportError::smtp(code, None, e)
+}
+
+// An international domain alone does not require SMTPUTF8. Nodemailer sends its
+// ASCII form unless the local part already needs UTF-8.
+fn smtp_mailbox(address: &str) -> Cow<'_, str> {
+    let Some((local, domain)) = address.rsplit_once('@') else {
+        return Cow::Borrowed(address);
+    };
+    if address.is_ascii() && !domain.bytes().any(|byte| byte.is_ascii_uppercase()) {
+        return Cow::Borrowed(address);
+    }
+    let Ok(ascii) = idna::domain_to_ascii_strict(domain) else {
+        return Cow::Borrowed(address);
+    };
+    let normalized = if local.is_ascii() {
+        ascii
+    } else {
+        idna::domain_to_unicode(&ascii).0
+    };
+    if normalized == domain {
+        Cow::Borrowed(address)
+    } else {
+        Cow::Owned(format!("{local}@{normalized}"))
+    }
 }
 
 impl LocalMail {
@@ -97,6 +122,7 @@ impl LocalMail {
                 "invalid SMTP envelope",
             ));
         }
+        let (from, to) = (smtp_mailbox(from), smtp_mailbox(to));
         let _slot = self
             .0
             .slots
@@ -324,9 +350,11 @@ mod tests {
                         assert_eq!(c, format!("EHLO {host}\r\n").as_bytes());
                         sock.get_mut().write_all(b"250 test\r\n").await.unwrap()
                     }
-                    b"MAIL FROM:<>\r\n" | b"RCPT TO:<dest@example.invalid>\r\n" | b"NOOP\r\n" => {
-                        sock.get_mut().write_all(b"250 test\r\n").await.unwrap()
-                    }
+                    b"MAIL FROM:<>\r\n"
+                    | b"RCPT TO:<dest@example.invalid>\r\n"
+                    | b"MAIL FROM:<sender@xn--bcher-kva.example>\r\n"
+                    | b"RCPT TO:<dest@xn--bcher-kva.example>\r\n"
+                    | b"NOOP\r\n" => sock.get_mut().write_all(b"250 test\r\n").await.unwrap(),
                     b"DATA\r\n" => {
                         sock.get_mut().write_all(b"354 ready\r\n").await.unwrap();
                         let mut lines = Vec::new();
@@ -359,14 +387,13 @@ mod tests {
             None,
         )
         .unwrap();
-        for _ in 0..2 {
+        for (from, to) in [
+            ("", "dest@example.invalid"),
+            ("sender@bücher.example", "dest@bücher.example"),
+        ] {
             timeout(
                 Duration::from_secs(3),
-                local.deliver(
-                    "",
-                    "dest@example.invalid",
-                    b"Subject: binary\r\n\r\n.\xff\r\n",
-                ),
+                local.deliver(from, to, b"Subject: binary\r\n\r\n.\xff\r\n"),
             )
             .await
             .unwrap()

@@ -1,6 +1,6 @@
 use crate::{
     bridge::Bridge,
-    message::Mail,
+    message::{Mail, json_truthy},
     receipt::{Reply, database},
     spam::{Verdict, gtube},
 };
@@ -49,6 +49,11 @@ fn audit_event(event: &Value, extra: Value) -> Value {
     }
     result
 }
+
+fn reputation_block(scans: &[Value]) -> Option<&Value> {
+    scans.iter().find(|result| json_truthy(&result["blocked"]))
+}
+
 impl Bridge {
     async fn audit(&self, event: Value) -> Result<()> {
         database(&self.store, move |s| Ok(s.audit(&event)?)).await
@@ -120,7 +125,7 @@ impl Bridge {
                 }),
             )
             .await?;
-        let blocked = scans.iter().find(|v| v["blocked"] == true);
+        let blocked = reputation_block(&scans);
         let sender_domain = blocked
             .and_then(|b| b["senderDomain"].as_str())
             .map(str::to_owned)
@@ -433,5 +438,23 @@ impl Bridge {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn picks_first_positive_javascript_reputation_verdict() {
+        let scans = [
+            json!({"blocked": false}),
+            json!({"blocked": 0}),
+            json!({}),
+            json!({"blocked": 1, "pluginId": "first"}),
+            json!({"blocked": true, "pluginId": "second"}),
+        ];
+        assert_eq!(reputation_block(&scans[..3]), None);
+        assert_eq!(reputation_block(&scans), Some(&scans[3]));
     }
 }
