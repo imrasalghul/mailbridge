@@ -4,6 +4,17 @@ const id = process.env.MAILBRIDGE_PLUGIN_ID;
 createInterface({input:process.stdin}).once('line', async line => {
   const {apiVersion, operation, requestId, payload:p} = JSON.parse(line);
   const reply = (result) => process.stdout.write(JSON.stringify({apiVersion,requestId,ok:true,result})+'\n');
+  if (p.mode === 'local-socket') {
+    const server = require('node:net').createServer();
+    return server.listen(0, '127.0.0.1', () => {
+      const listening = server.address().port > 0;
+      server.close(() => reply({
+        listening,
+        usableTempDir: require('node:fs').existsSync(require('node:os').tmpdir()),
+        hostSecret: Object.hasOwn(process.env, 'WEBHOOK_SECRET')
+      }));
+    });
+  }
   if (p.mode === 'isolation') {
     const fs=require('node:fs');
     const writeProbe = path => { try { fs.writeFileSync(path,'synthetic'); return 'ok'; } catch(e) { return e.code; } };

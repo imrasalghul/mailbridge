@@ -45,6 +45,14 @@ fn config_error(name: &str) -> PluginError {
     PluginError::new("PLUGIN_CONFIG", format!("invalid {name}"))
 }
 
+fn helper_environment_key(key: &str) -> bool {
+    #[cfg(windows)]
+    let upper = key.to_ascii_uppercase();
+    #[cfg(windows)]
+    let key = upper.as_str();
+    !key.starts_with("NODE_") || key == "NODE_EXTRA_CA_CERTS"
+}
+
 pub(crate) fn executable(name: &str, path: &str) -> Option<PathBuf> {
     let name = if cfg!(windows) && !name.ends_with(".exe") {
         format!("{name}.exe")
@@ -69,6 +77,32 @@ pub(crate) fn executable(name: &str, path: &str) -> Option<PathBuf> {
 }
 
 impl Settings {
+    pub(crate) fn node_command(&self) -> Option<Command> {
+        let mut cmd = Command::new(self.node.as_ref()?);
+        cmd.env_clear();
+        // Node's libuv child launcher restores these Windows installation,
+        // account and temp paths even when passed a restricted environment.
+        // Winsock in particular cannot initialize without SYSTEMROOT.
+        #[cfg(windows)]
+        for key in [
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "LOGONSERVER",
+            "SYSTEMDRIVE",
+            "SYSTEMROOT",
+            "TEMP",
+            "USERDOMAIN",
+            "USERNAME",
+            "USERPROFILE",
+            "WINDIR",
+        ] {
+            if let Some(value) = env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        Some(cmd)
+    }
+
     pub(crate) fn from_env(data_dir: &Path, env: Environment) -> Result<Self, PluginError> {
         #[cfg(windows)]
         let env = {
@@ -280,19 +314,23 @@ impl Settings {
         request: &Value,
         mut closing: Option<watch::Receiver<bool>>,
     ) -> Result<T, PluginError> {
-        let mut child =
-            Command::new(self.node.as_deref().ok_or_else(unavailable)?)
-                .arg(&self.helper)
-                .env_clear()
-                .envs(self.env.iter().filter(|(k, _)| {
-                    !k.starts_with("NODE_") || k.as_str() == "NODE_EXTRA_CA_CERTS"
-                }))
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|_| unavailable())?;
+        let mut child = self
+            .node_command()
+            .ok_or_else(|| inspection_error("Node runtime not found"))?
+            .arg(&self.helper)
+            .envs(
+                self.env
+                    .iter()
+                    .filter(|(key, _)| helper_environment_key(key)),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|e| {
+                inspection_error(format!("could not start registry reader ({:?})", e.kind()))
+            })?;
         let mut stdin = child.stdin.take().ok_or_else(unavailable)?;
         let mut stdout = child.stdout.take().ok_or_else(unavailable)?;
         let bytes = serde_json::to_vec(request).map_err(|_| unavailable())?;
@@ -319,13 +357,23 @@ impl Settings {
         let ((), out, status) = tokio::select! {
             biased;
             _ = stopped => {let _=child.kill().await; return Err(unavailable());},
-            value = exchange => value.map_err(|_|unavailable())?,
+            value = exchange => value.map_err(|e|inspection_error(format!("reader I/O failed ({:?})",e.kind())))?,
         };
         if !status.success() {
-            return Err(unavailable());
+            return Err(inspection_error(format!(
+                "registry reader exited with {status}"
+            )));
         }
-        serde_json::from_slice(&out).map_err(|_| unavailable())
+        serde_json::from_slice(&out)
+            .map_err(|_| inspection_error("invalid registry reader response"))
     }
+}
+
+fn inspection_error(stage: impl std::fmt::Display) -> PluginError {
+    PluginError::new(
+        "PLUGIN_INSPECTION",
+        format!("plugin integrity inspection unavailable: {stage}"),
+    )
 }
 
 pub(super) fn unavailable() -> PluginError {
@@ -333,4 +381,19 @@ pub(super) fn unavailable() -> PluginError {
         "PLUGIN_INSPECTION",
         "plugin integrity inspection unavailable",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::helper_environment_key;
+
+    #[test]
+    fn registry_reader_keeps_the_ca_and_scoped_plugin_settings() {
+        assert!(helper_environment_key("NODE_EXTRA_CA_CERTS"));
+        assert!(helper_environment_key("MAILBRIDGE_PLUGIN_SCANNER_TOKEN"));
+        assert!(!helper_environment_key("NODE_OPTIONS"));
+        assert!(!helper_environment_key("NODE_PATH"));
+        assert!(helper_environment_key("nOdE_eXtRa_Ca_CeRtS"));
+        assert_eq!(helper_environment_key("nOdE_oPtIoNs"), !cfg!(windows));
+    }
 }
