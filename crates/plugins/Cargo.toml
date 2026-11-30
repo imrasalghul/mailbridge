@@ -9,6 +9,7 @@ license = "GPL-3.0-only"
 anyhow = "1"
 mailbridge-js-json = { path = "../js-json" }
 mailbridge-env = { path = "../env" }
+mailbridge-providers = { path = "../../plugins" }
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_bytes = "0.11"

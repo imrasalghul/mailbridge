@@ -10,6 +10,7 @@ Usage: mailbridge [run] COMMAND [arguments]
   queue retry ID|--all       Requeue one parked message or all parked messages
   queue delete ID --yes      Delete a queue item
   plugins [list]             List installed plugins
+  plugins bundled            List bundled Rust outbound providers
   plugins install|upgrade PACKAGE@VERSION
   plugins enable|disable|test|rollback|remove ID
   help                       Show this help

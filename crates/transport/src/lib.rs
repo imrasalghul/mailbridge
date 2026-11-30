@@ -7,7 +7,7 @@ mod relay;
 mod tls;
 mod wire;
 
-pub use cloudflare::{Cloudflare, ProviderResult};
+pub use cloudflare::{Cloudflare, ProviderResult, RelayMime};
 pub use local::LocalMail;
 pub use relay::{Relay, RelayMessage, RelayReply};
 pub use tls::{http_client_builder, load_extra_ca_certs};

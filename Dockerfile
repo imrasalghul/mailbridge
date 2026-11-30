@@ -3,6 +3,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends cmake clang && 
 WORKDIR /source
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY plugins ./plugins
 COPY src ./src
 RUN cargo build --release --locked --bin mailbridge
 

@@ -81,7 +81,27 @@ Base64 handoff preserves 8-bit mail across transport. Later changes to signed he
 
 The Rust plugin host speaks the existing API v1 JSON-lines protocol. Existing JavaScript plugins run under Node in a child process or in the configured Docker sandbox. The compatibility hook uses the existing npm registry, package integrity checks, and scoped settings. Packaged installations include Node and npm.
 
-Cloudflare Email Service is built in. Setup offers SendGrid, Resend, Mailgun and community providers through separately published plugins. Install a trusted provider package and select its manifest ID in `RELAY_UPSTREAM_PROVIDER`. Inbound scanners handle reputation or classification. Middleware can change the envelope, replace the message or reject it before local delivery. Setup accepts exact npm package versions, prompts for their settings and checks the selected configuration before enabling them.
+### Bundled outbound providers
+
+The Rust backend ships four provider plugins in its executable. Run `mailbridge plugins bundled` to list them. Select one in guided setup or set `RELAY_UPSTREAM_PROVIDER` to its full ID and configure the listed environment variables. Enable the trusted SMTP relay with `SMTP_RELAY_ENABLED=true` and restart the service.
+
+| Target | Service | Required environment settings |
+| --- | --- | --- |
+| `bundled:resend` | Resend | `MAILBRIDGE_PLUGIN_RESEND_API_KEY` |
+| `bundled:sendgrid` | Twilio SendGrid | `MAILBRIDGE_PLUGIN_SENDGRID_API_KEY` |
+| `bundled:aws` | Amazon SES v2 | `MAILBRIDGE_PLUGIN_AWS_REGION`, `MAILBRIDGE_PLUGIN_AWS_ACCESS_KEY_ID`, `MAILBRIDGE_PLUGIN_AWS_SECRET_ACCESS_KEY` |
+| `bundled:azure` | Azure Communication Services Email | `MAILBRIDGE_PLUGIN_AZURE_ENDPOINT`, `MAILBRIDGE_PLUGIN_AZURE_ACCESS_KEY` |
+
+For temporary AWS credentials, also set `MAILBRIDGE_PLUGIN_AWS_SESSION_TOKEN`. Azure takes the resource origin (for example `https://your-resource.communication.azure.com`) and the base64 access key. Use a sender authorized in the selected provider account. Run `mailbridge plugins test bundled:resend` as the service user to check local configuration and child execution. A successful mail submission records provider acceptance. Azure returns the operation ID for tracking the send.
+
+Each submission uses the current SMTP envelope. For Resend, a message with multiple blind recipients and no visible recipient enters the encrypted per-recipient queue before submission. This keeps the other blind addresses private. SendGrid can handle that case in one API request using separate personalizations. AWS sends raw MIME and strips blind-recipient headers. The other adapters translate MIME bodies, reply addresses and attachments into their provider’s JSON format.
+
+Bundled plugins use the existing API v1 process limits and Docker isolation settings. In Docker sandbox mode on Linux, the runner can mount the installed executable read-only in the pinned runner image. For a remote Docker daemon or a non-Linux host, set `MAILBRIDGE_NATIVE_PLUGIN_DOCKER_IMAGE` to a pre-pulled, digest-pinned Linux Mailbridge image containing this version of `/app/mailbridge`. Configure `MAILBRIDGE_PLUGIN_DOCKER_NETWORK` with provider egress for delivery.
+
+### Installed JavaScript plugins
+
+Bare plugin IDs such as `resend` and `sendgrid` select installed npm provider plugins. Existing packages, registry entries and queue rows keep their meaning. Cloudflare Email Service remains available as `cloudflare`. Setup also supports Mailgun and other community packages. Inbound scanners handle reputation or classification, and middleware can change or reject a message before local delivery.
+
 
 From a checkout, run these commands on the host that owns the plugin files. The standard Compose service mounts the plugin tree read-only. The CLI maps its `/app/data` paths back to the checkout's `data` directory. Substitute the published package name and manifest ID.
 

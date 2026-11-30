@@ -76,6 +76,8 @@ jobs:
           node -e "require('node:child_process').execFileSync('docker', ['pull', require('./lib/plugin-process').DEFAULT_DOCKER_IMAGE], { stdio: 'inherit' })"
           node --test test/plugin-process.test.js
           cargo +1.100.1 test --locked -p mailbridge-plugins --test compatibility real_docker_container_enforces_the_v1_sandbox
+          MAILBRIDGE_PLUGIN_SANDBOX=docker MAILBRIDGE_PLUGIN_RESEND_API_KEY=fixture \
+            ./target/debug/mailbridge plugins test bundled:resend
 
       - name: Validate Worker bundle
         if: runner.os == 'Linux'

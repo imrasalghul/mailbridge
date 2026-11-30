@@ -438,7 +438,12 @@ fn wizard(cwd: &Path, app: &Path, system: bool, p: &mut Prompt<'_>) -> Result<()
             setting(&existing, "SPAMASSASSIN_MODE", "local"),
         )?,
     );
-    let mut choices = vec!["sendgrid", "resend", "mailgun", "cloudflare", "community"];
+    let bundled: Vec<_> = mailbridge_providers::IDS
+        .iter()
+        .map(|id| format!("bundled:{id}"))
+        .collect();
+    let mut choices: Vec<_> = bundled.iter().map(String::as_str).collect();
+    choices.extend(["sendgrid", "resend", "mailgun", "cloudflare", "community"]);
     for id in &installed {
         if !choices.contains(&id.as_str()) {
             choices.push(id);
@@ -494,7 +499,27 @@ fn wizard(cwd: &Path, app: &Path, system: bool, p: &mut Prompt<'_>) -> Result<()
             plugins.select(&registry, p, &mut env, label, None)?;
         }
     }
-    if ["sendgrid", "resend", "mailgun", "community"].contains(&provider.as_str())
+    if let Some(id) = mailbridge_providers::name(&provider) {
+        for field in mailbridge_providers::fields(id) {
+            let key = mailbridge_providers::env_key(id, field);
+            let prompt = if field.secret {
+                format!("{provider} {} (secret, blank keeps existing)", field.name)
+            } else {
+                format!("{provider} {}", field.name)
+            };
+            let default = if field.secret {
+                ""
+            } else {
+                setting(&env, &key, "")
+            };
+            let answer = p.ask(&prompt, default)?;
+            if !answer.is_empty() {
+                env.insert(key, answer);
+            }
+        }
+        let effective = env.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+        mailbridge_providers::settings(id, &effective).map_err(anyhow::Error::msg)?;
+    } else if ["sendgrid", "resend", "mailgun", "community"].contains(&provider.as_str())
         && (!installed.contains(&provider) || provider == "community")
     {
         let label = if provider == "community" {

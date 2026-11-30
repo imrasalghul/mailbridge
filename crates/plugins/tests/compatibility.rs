@@ -442,6 +442,193 @@ async fn fresh_modern_registry_is_usable_without_a_node_installation() {
     );
 }
 
+#[tokio::test]
+async fn bundled_providers_are_inspected_only_when_selected_even_without_node() {
+    let temp = fixture();
+    let data = temp.path();
+    let host = host(data, &[("PATH", "")]);
+    let idle = host.readiness(None).await;
+    assert!(idle.ready && idle.inbound_ready && idle.plugins.is_empty());
+    let selected = host.readiness(Some("bundled:resend")).await;
+    assert!(!selected.ready && selected.inbound_ready);
+    assert_eq!(selected.plugins.len(), 1);
+    assert_eq!(selected.plugins[0]["id"], "bundled:resend");
+    assert_eq!(selected.plugins[0]["state"], "unavailable");
+
+    let scoped = host
+        .snapshot(Scope::Provider("bundled:resend"))
+        .await
+        .unwrap();
+    let err = scoped
+        .deliver("bundled:resend", "m", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "PLUGIN_CONFIG");
+    assert_eq!(err.plugin_id.as_deref(), Some("bundled:resend"));
+    for id in ["resend", "bundled:aws"] {
+        let err = scoped.deliver(id, "m", json!({})).await.unwrap_err();
+        assert_eq!(err.code, "PLUGIN_UNAVAILABLE");
+    }
+    assert!(
+        host.snapshot(Scope::Inbound)
+            .await
+            .unwrap()
+            .deliver("bundled:resend", "m", json!({}))
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn bundled_selection_coexists_with_an_installed_provider_using_the_same_short_id() {
+    let temp = fixture();
+    install(temp.path(), "resend", "provider", "", "100", "fail-closed");
+    let host = host(
+        temp.path(),
+        &[("MAILBRIDGE_PLUGIN_RESEND_API_KEY", "fixture-key")],
+    );
+    let selected = host.readiness(Some("bundled:resend")).await;
+    assert!(selected.ready);
+    assert_eq!(selected.plugins.len(), 2);
+    assert_eq!(selected.plugins[0]["id"], "resend");
+    assert_eq!(selected.plugins[1]["id"], "bundled:resend");
+    let result = host
+        .snapshot(Scope::Provider("resend"))
+        .await
+        .unwrap()
+        .deliver("resend", "m", json!({"rawInput":"/wA=","to":[]}))
+        .await
+        .unwrap();
+    assert_eq!(result["pluginId"], "resend");
+    assert_eq!(result["bytes"], "ff00");
+}
+
+#[test]
+fn native_docker_image_accepts_only_a_sha256_digest() {
+    let temp = fixture();
+    let env = HashMap::from([
+        ("MAILBRIDGE_PLUGIN_SANDBOX".into(), "docker".into()),
+        (
+            "MAILBRIDGE_NATIVE_PLUGIN_DOCKER_IMAGE".into(),
+            "mailbridge:latest".into(),
+        ),
+    ]);
+    let error = Plugins::with_env(temp.path(), env).err().unwrap();
+    assert_eq!(error.code, "PLUGIN_CONFIG");
+    assert!(
+        error
+            .to_string()
+            .contains("MAILBRIDGE_NATIVE_PLUGIN_DOCKER_IMAGE")
+    );
+}
+
+#[cfg(not(target_os = "linux"))]
+#[tokio::test]
+async fn native_docker_requires_a_linux_runner_image_on_other_platforms() {
+    let temp = fixture();
+    let host = host(
+        temp.path(),
+        &[
+            ("MAILBRIDGE_PLUGIN_SANDBOX", "docker"),
+            ("MAILBRIDGE_PLUGIN_RESEND_API_KEY", "fixture-key"),
+            ("PATH", ""),
+        ],
+    );
+    let readiness = host.readiness(Some("bundled:resend")).await;
+    assert!(!readiness.ready && readiness.inbound_ready);
+    let error = host
+        .snapshot(Scope::Provider("bundled:resend"))
+        .await
+        .unwrap()
+        .deliver("bundled:resend", "sandbox-probe", json!({}))
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, "PLUGIN_CONFIG");
+    assert!(
+        error
+            .to_string()
+            .contains("MAILBRIDGE_NATIVE_PLUGIN_DOCKER_IMAGE")
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn bundled_docker_dispatch_keeps_isolation_and_executor_accounting_without_node() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = fixture();
+    let bin = temp.path().join("bin");
+    fs::create_dir(&bin).unwrap();
+    let docker = bin.join("docker");
+    fs::write(
+        &docker,
+        r#"#!/bin/sh
+printf '%s\n' "$@" > "$TEST_ARGV"
+IFS= read -r frame
+printf '%s\n' '{"apiVersion":1,"requestId":"sandbox-probe","ok":true,"result":{}}'
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&docker, fs::Permissions::from_mode(0o755)).unwrap();
+    let image = format!("mailbridge:test@sha256:{}", "a".repeat(64));
+    let images =
+        std::iter::once(Some(image.as_str())).chain(cfg!(target_os = "linux").then_some(None));
+    for image in images {
+        let log = temp.path().join("sandbox.args");
+        let mut env = vec![
+            ("MAILBRIDGE_PLUGIN_SANDBOX", "docker"),
+            ("MAILBRIDGE_PLUGIN_RESEND_API_KEY", "fixture-key"),
+            ("PATH", bin.to_str().unwrap()),
+            ("TEST_ARGV", log.to_str().unwrap()),
+        ];
+        if let Some(image) = image {
+            env.push(("MAILBRIDGE_NATIVE_PLUGIN_DOCKER_IMAGE", image));
+        }
+        let host = host(temp.path(), &env);
+        let result = host
+            .snapshot(Scope::Provider("bundled:resend"))
+            .await
+            .unwrap()
+            .deliver("bundled:resend", "sandbox-probe", json!({}))
+            .await
+            .unwrap();
+        assert_eq!(result["pluginId"], "bundled:resend");
+        assert_eq!(
+            host.execution_status()["plugins"]["bundled:resend"]["succeeded"],
+            1
+        );
+        let argv = fs::read_to_string(log).unwrap();
+        let args: Vec<_> = argv.lines().collect();
+        assert!(args.ends_with(&["provider-plugin", "resend"]));
+        for flag in [
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--user=65534:65534",
+            "--pull=never",
+            "--network=none",
+            "--memory=256m",
+            "--entrypoint=/app/mailbridge",
+            "MAILBRIDGE_PLUGIN_SECRETS_JSON",
+        ] {
+            assert!(args.contains(&flag), "missing {flag}");
+        }
+        if let Some(image) = image {
+            assert!(args.contains(&image));
+            assert!(!args.contains(&"--mount"));
+        } else {
+            let exe = std::env::current_exe().unwrap().canonicalize().unwrap();
+            let mount = format!(
+                "type=bind,src={},dst=/app/mailbridge,readonly",
+                exe.display()
+            );
+            assert!(args.contains(&mount.as_str()));
+        }
+        assert!(!argv.contains("WEBHOOK_SECRET"));
+        assert!(!argv.contains("fixture-key"));
+        host.shutdown().await;
+    }
+}
+
 /// Run on a Docker-enabled Linux runner with the configured digest already pulled.
 #[cfg(target_os = "linux")]
 #[tokio::test]

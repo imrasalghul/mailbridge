@@ -322,3 +322,23 @@ fn custom_legacy_1024_bit_pkcs1_key_is_reused_by_setup() {
     assert!(!dir.join("secrets/mailbridge-r2-private.pem").exists());
     assert!(!transcript.contains("BEGIN RSA PRIVATE KEY"));
 }
+
+#[test]
+fn bundled_provider_setup_saves_only_its_scoped_fields_without_an_npm_release() {
+    let root = fixture();
+    let transcript = answers(root.path(), |label| {
+        [
+            ("Outbound provider", "bundled:resend"),
+            ("bundled:resend API_KEY", "fixture-api-key"),
+        ]
+        .into_iter()
+        .find(|(prefix, _)| label.starts_with(prefix))
+        .map(|(_, answer)| answer.into())
+    })
+    .unwrap();
+    assert!(!transcript.contains("Exact npm package"));
+    assert!(!transcript.contains("fixture-api-key"));
+    let env = parse_env(&fs::read_to_string(root.path().join(".env")).unwrap());
+    assert_eq!(env["RELAY_UPSTREAM_PROVIDER"], "bundled:resend");
+    assert_eq!(env["MAILBRIDGE_PLUGIN_RESEND_API_KEY"], "fixture-api-key");
+}

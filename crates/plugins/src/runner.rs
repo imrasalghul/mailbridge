@@ -59,17 +59,94 @@ pub(crate) fn numeric_status(v: &Value) -> Option<u16> {
     (n.fract() == 0.0 && (100.0..=599.0).contains(&n)).then_some(n as u16)
 }
 
-fn command(s: &Settings, e: &Entry) -> Result<(Command, Option<String>), PluginError> {
+// Docker's --mount syntax uses commas to separate fields. Pass only a single,
+// canonical source path and never let a path add or modify a mount option.
+fn bind_mount(source: &Path, target: &str, e: &Entry) -> Result<String, PluginError> {
+    let invalid = || e.error("PLUGIN_CONFIG", "has an invalid sandbox mount path");
+    let source = source.to_str().ok_or_else(invalid)?;
+    // Windows canonicalization uses an extended-length prefix. Docker expects
+    // conventional drive or UNC bind-mount paths.
+    #[cfg(windows)]
+    let source = if let Some(unc) = source.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        source.strip_prefix(r"\\?\").unwrap_or(source).to_owned()
+    };
+    if source.bytes().any(|b| b < 32 || b == b'"' || b == b',') {
+        return Err(invalid());
+    }
+    Ok(format!("type=bind,src={source},dst={target},readonly"))
+}
+
+fn docker_command(s: &Settings, e: &Entry, path: &str) -> Result<(Command, String), PluginError> {
+    let name = format!("mailbridge-plugin-{}", Uuid::new_v4());
+    let mut cmd = Command::new(
+        executable("docker", path)
+            .ok_or_else(|| e.error("PLUGIN_START", "could not start Docker"))?,
+    );
+    let memory = 256.max(s.memory_mb.saturating_mul(2));
+    cmd.env_clear()
+        .envs(&s.env)
+        .args(["run", "--rm", "--interactive", "--init"])
+        .arg(format!("--name={name}"))
+        .args([
+            "--pull=never",
+            "--log-driver=none",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges",
+            "--user=65534:65534",
+        ])
+        .arg(format!("--network={}", s.network))
+        .args(["--pids-limit=64", "--cpus=1"])
+        .arg(format!("--memory={memory}m"))
+        .arg(format!("--memory-swap={memory}m"))
+        .arg("--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m");
+    Ok((cmd, name))
+}
+
+fn node_arguments(cmd: &mut Command, s: &Settings, e: &Entry) -> Result<(), PluginError> {
     let invalid = || e.error("PLUGIN_CONFIG", "has invalid execution configuration");
     let directory = e.directory.as_ref().ok_or_else(invalid)?;
-    let relative = e.entrypoint.as_ref().ok_or_else(invalid)?;
-    let entrypoint = directory.join(relative);
-    let settings = e
-        .settings
-        .as_ref()
-        .ok_or_else(|| e.error("PLUGIN_CONFIG", "has invalid or missing settings"))?;
+    let entrypoint = directory.join(e.entrypoint.as_ref().ok_or_else(invalid)?);
+    let entrypoint = if s.docker {
+        let root = e
+            .release_directory
+            .as_ref()
+            .unwrap_or(directory)
+            .canonicalize()
+            .map_err(|_| invalid())?;
+        let mounted = |path: &Path| {
+            let real = path.canonicalize().map_err(|_| invalid())?;
+            let relative = real.strip_prefix(&root).map_err(|_| invalid())?;
+            let mut mounted = String::from("/plugin");
+            for component in relative.components() {
+                mounted.push('/');
+                mounted.push_str(component.as_os_str().to_str().ok_or_else(invalid)?);
+            }
+            Ok::<_, PluginError>(mounted)
+        };
+        cmd.arg("--mount")
+            .arg(bind_mount(&root, "/plugin", e)?)
+            .arg(format!("--workdir={}", mounted(directory)?))
+            .args(["--env", "NODE_ENV", "--entrypoint=node"])
+            .arg(&s.image);
+        mounted(&entrypoint)?.into()
+    } else {
+        entrypoint
+    };
+    if s.memory_mb > 0 {
+        cmd.arg(format!("--max-old-space-size={}", s.memory_mb));
+    }
+    cmd.env("NODE_ENV", "production")
+        .current_dir(directory)
+        .arg(entrypoint);
+    Ok(())
+}
+
+fn command(s: &Settings, e: &Entry) -> Result<(Command, Option<String>), PluginError> {
+    let settings = e.execution_settings()?;
     let vars = [
-        ("NODE_ENV", "production".to_owned()),
         ("MAILBRIDGE_PLUGIN_ID", e.id.clone()),
         ("MAILBRIDGE_PLUGIN_API_VERSION", "1".into()),
         (
@@ -81,90 +158,68 @@ fn command(s: &Settings, e: &Entry) -> Result<(Command, Option<String>), PluginE
             settings["secrets"].to_string(),
         ),
     ];
-    let heap = (s.memory_mb > 0).then(|| format!("--max-old-space-size={}", s.memory_mb));
     let path = s.env.get("PATH").map(String::as_str).unwrap_or_default();
-    let (mut cmd, name) = if s.docker {
-        let root = e
-            .release_directory
-            .as_ref()
-            .unwrap_or(directory)
-            .canonicalize()
-            .map_err(|_| invalid())?;
-        let root_str = root.to_str().ok_or_else(invalid)?;
-        // Rust's Windows canonicalization uses an extended-length prefix. The
-        // Docker CLI expects conventional drive or UNC bind-mount paths.
-        #[cfg(windows)]
-        let root_str = if let Some(unc) = root_str.strip_prefix(r"\\?\UNC\") {
-            format!(r"\\{unc}")
-        } else {
-            root_str
-                .strip_prefix(r"\\?\")
-                .unwrap_or(root_str)
-                .to_owned()
-        };
-
-        if root_str.bytes().any(|b| b < 32 || b == b'"' || b == b',') {
-            return Err(invalid());
-        }
-        let mounted = |p: &Path| {
-            let real = p.canonicalize().map_err(|_| invalid())?;
-            let relative = real.strip_prefix(&root).map_err(|_| invalid())?;
-            let mut mounted = String::from("/plugin");
-            for component in relative.components() {
-                mounted.push('/');
-                mounted.push_str(component.as_os_str().to_str().ok_or_else(invalid)?);
-            }
-            Ok::<_, PluginError>(mounted)
-        };
-        let name = format!("mailbridge-plugin-{}", Uuid::new_v4());
-        let mut cmd = Command::new(
-            executable("docker", path)
-                .ok_or_else(|| e.error("PLUGIN_START", "could not start Docker"))?,
-        );
-        let memory = 256.max(s.memory_mb.saturating_mul(2));
-        cmd.env_clear()
-            .envs(&s.env)
-            .args(["run", "--rm", "--interactive", "--init"])
-            .arg(format!("--name={name}"))
-            .args([
-                "--pull=never",
-                "--log-driver=none",
-                "--read-only",
-                "--cap-drop=ALL",
-                "--security-opt=no-new-privileges",
-                "--user=65534:65534",
-            ])
-            .arg(format!("--network={}", s.network))
-            .args(["--pids-limit=64", "--cpus=1"])
-            .arg(format!("--memory={memory}m"))
-            .arg(format!("--memory-swap={memory}m"))
-            .args(["--tmpfs=/tmp:rw,nosuid,nodev,noexec,size=16m", "--mount"])
-            .arg(format!("type=bind,src={root_str},dst=/plugin,readonly"))
-            .arg(format!("--workdir={}", mounted(directory)?));
+    let current_exe = || {
+        std::env::current_exe()
+            .map_err(|_| e.error("PLUGIN_START", "could not locate the Mailbridge executable"))
+    };
+    let (mut cmd, container) = if s.docker {
+        let (mut cmd, name) = docker_command(s, e, path)?;
         for (key, _) in &vars {
             cmd.args(["--env", key]);
         }
-        cmd.arg("--entrypoint=node")
-            .arg(&s.image)
-            .args(heap)
-            .arg(mounted(&entrypoint)?);
         (cmd, Some(name))
+    } else if e.bundled.is_some() {
+        let mut cmd = Command::new(current_exe()?);
+        cmd.env_clear();
+        // Winsock needs the installation path even for a native Rust program.
+        #[cfg(windows)]
+        if let Some(root) = std::env::var_os("SystemRoot") {
+            cmd.env("SystemRoot", root);
+        }
+        (cmd, None)
     } else {
         let mut cmd = s
             .node_command()
             .ok_or_else(|| e.error("PLUGIN_START", "could not start Node"))?;
-        cmd.env("PATH", path).args(heap).arg(entrypoint);
+        cmd.env("PATH", path);
         (cmd, None)
     };
+    if let Some(id) = e.bundled {
+        if s.docker {
+            let image = if let Some(image) = &s.native_image {
+                image
+            } else {
+                #[cfg(not(target_os = "linux"))]
+                return Err(e.error(
+                    "PLUGIN_CONFIG",
+                    "requires MAILBRIDGE_NATIVE_PLUGIN_DOCKER_IMAGE on this platform",
+                ));
+                #[cfg(target_os = "linux")]
+                {
+                    let source = current_exe()?.canonicalize().map_err(|_| {
+                        e.error("PLUGIN_START", "could not locate the Mailbridge executable")
+                    })?;
+                    cmd.arg("--mount")
+                        .arg(bind_mount(&source, "/app/mailbridge", e)?);
+                    &s.image
+                }
+            };
+            cmd.args(["--workdir=/tmp", "--entrypoint=/app/mailbridge"])
+                .arg(image);
+        }
+        cmd.args(["provider-plugin", id]);
+    } else {
+        node_arguments(&mut cmd, s, e)?;
+    }
     cmd.envs(vars)
-        .current_dir(directory)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .kill_on_drop(true);
     #[cfg(unix)]
     cmd.process_group(0);
-    Ok((cmd, name))
+    Ok((cmd, container))
 }
 
 async fn remove_container(s: &Settings, name: &str) -> bool {
@@ -349,6 +404,47 @@ pub(crate) async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn bundled_process_runs_this_executable_with_only_the_selected_provider_contract() {
+        let temp = tempfile::tempdir().unwrap();
+        let env = HashMap::from([
+            (
+                "MAILBRIDGE_PLUGIN_RESEND_API_KEY".into(),
+                "scoped-test".into(),
+            ),
+            (
+                "MAILBRIDGE_PLUGIN_SENDGRID_API_KEY".into(),
+                "other-test".into(),
+            ),
+            ("WEBHOOK_SECRET".into(), "host-test".into()),
+        ]);
+        let settings = Settings::from_env(temp.path(), env).unwrap();
+        let entry = settings.bundled_entry("bundled:resend").unwrap();
+        let (command, container) = command(&settings, &entry).unwrap();
+        assert!(container.is_none());
+        let child = command.as_std();
+        assert_eq!(
+            Path::new(child.get_program()),
+            std::env::current_exe().unwrap()
+        );
+        assert!(child.get_args().eq(["provider-plugin", "resend"]));
+        let mut env: HashMap<_, _> = child
+            .get_envs()
+            .map(|(k, v)| (k.to_str().unwrap(), v.and_then(|v| v.to_str()).unwrap()))
+            .collect();
+        #[cfg(windows)]
+        env.remove("SystemRoot");
+        assert_eq!(env.remove("MAILBRIDGE_PLUGIN_ID"), Some("bundled:resend"));
+        assert_eq!(env.remove("MAILBRIDGE_PLUGIN_API_VERSION"), Some("1"));
+        assert_eq!(env.remove("MAILBRIDGE_PLUGIN_CONFIG_JSON"), Some("{}"));
+        assert_eq!(
+            env.remove("MAILBRIDGE_PLUGIN_SECRETS_JSON"),
+            Some(r#"{"API_KEY":"scoped-test"}"#)
+        );
+        assert!(env.is_empty());
+    }
 
     #[test]
     fn strict_scan_only_requires_finite_numbers_in_validated_fields() {
