@@ -47,15 +47,19 @@ jobs:
             node <<'JS'
           const fs = require('node:fs');
           const lines = fs.readFileSync('test-output.log', 'utf8').split(/\r?\n/);
-          const selected = new Set();
-          for (const [index, line] of lines.entries()) {
-            if (/panicked at|^error(?:\[|:)|^not ok|^✖|^failures:/.test(line)) {
-              for (const detail of lines.slice(index, index + 8)) selected.add(detail);
-            }
+          function annotate(title, text) {
+            const escaped = text.slice(0, 6000).replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
+            console.log('::error title=' + title + '::' + escaped);
           }
-          const body = [...selected].join('\n') || lines.slice(-15).join('\n');
-          const escaped = body.slice(0, 6000).replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
-          console.log('::error title=Backend test failure::' + escaped);
+          const rust = [];
+          const node = [];
+          for (const [index, line] of lines.entries()) {
+            if (/panicked at|^error\[/.test(line)) rust.push(...lines.slice(index, index + 7));
+            if (/^not ok|^✖/.test(line)) node.push(...lines.slice(index, index + 24));
+          }
+          if (rust.length) annotate('Rust test failure', rust.join('\n'));
+          if (node.length) annotate('Node compatibility test failure', node.join('\n'));
+          if (!rust.length && !node.length) annotate('Backend test failure', lines.slice(-20).join('\n'));
           JS
             exit 1
           fi
