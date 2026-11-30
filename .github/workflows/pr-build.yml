@@ -49,7 +49,7 @@ jobs:
           const lines = fs.readFileSync('test-output.log', 'utf8').split(/\r?\n/);
           const selected = new Set();
           for (const [index, line] of lines.entries()) {
-            if (/panicked at|^error(?:\[|:)|^not ok|^✖|^failures:/.test(line) || line.includes('panicked at')) {
+            if (/panicked at|^error(?:\[|:)|^not ok|^✖|^failures:/.test(line)) {
               for (const detail of lines.slice(index, index + 8)) selected.add(detail);
             }
           }
