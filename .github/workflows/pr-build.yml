@@ -41,7 +41,24 @@ jobs:
         env:
           RUSTUP_TOOLCHAIN: 1.100.1
           AWS_LC_SYS_PREBUILT_NASM: "1"
-        run: npm test
+        shell: bash
+        run: |
+          if ! npm test 2>&1 | tee test-output.log; then
+            node <<'JS'
+          const fs = require('node:fs');
+          const lines = fs.readFileSync('test-output.log', 'utf8').split(/\r?\n/);
+          const selected = new Set();
+          for (const [index, line] of lines.entries()) {
+            if (/panicked at|^error(?:\[|:)|^not ok|^✖|^failures:/.test(line) || line.includes('panicked at')) {
+              for (const detail of lines.slice(index, index + 8)) selected.add(detail);
+            }
+          }
+          const body = [...selected].join('\n') || lines.slice(-15).join('\n');
+          const escaped = body.slice(0, 6000).replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
+          console.log('::error title=Backend test failure::' + escaped);
+          JS
+            exit 1
+          fi
 
       - name: Build Docker image
         if: runner.os == 'Linux'
