@@ -44,7 +44,7 @@ for (const profile of ['legacy', 'modern']) test(`running ${profile} backend pre
   const privateKeyPath = path.join(root, 'fixture.pem');
   fs.writeFileSync(privateKeyPath, keys.privateKey.export({ type: 'pkcs8', format: 'pem' }));
   // Run the real sources with an isolated cwd and legacy-db location; never load a developer's .env or queue.
-  fs.copyFileSync(path.join(__dirname, '..', 'server.js'), path.join(root, 'server.js'));
+  fs.copyFileSync(path.join(__dirname, '..', 'test-support', 'server-1.4.5.cjs'), path.join(root, 'server.js'));
   fs.cpSync(path.join(__dirname, '..', 'lib'), path.join(root, 'lib'), { recursive: true });
   fs.mkdirSync(path.join(root, 'data'));
   fs.writeFileSync(path.join(root, 'data', 'plugins.lock.json'), JSON.stringify({ apiVersion: 1, plugins: {} }));
@@ -71,7 +71,8 @@ for (const profile of ['legacy', 'modern']) test(`running ${profile} backend pre
   });
   spamd.listen(0, '127.0.0.1');
   await once(spamd, 'listening');
-  const child = spawn(process.execPath, ['server.js'], { cwd: root, windowsHide: true,
+  const nativeBinary = process.env.MAILBRIDGE_TEST_BINARY;
+  const child = spawn(nativeBinary || process.execPath, nativeBinary ? ['start'] : ['server.js'], { cwd: root, windowsHide: true,
     env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, NODE_PATH: path.join(__dirname, '..', 'node_modules'),
       PORT: '0', WEBHOOK_SECRET: 'synthetic-webhook', QUEUE_MASTER_KEY: crypto.randomBytes(32).toString('base64'),
       DATA_DIR: path.join(root, 'data'), SECRETS_DB_PATH: path.join(root, 'secrets.db'), MAILBRIDGE_PRIVATE_KEY_PATH: privateKeyPath,

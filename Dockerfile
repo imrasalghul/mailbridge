@@ -1,3 +1,11 @@
+FROM rust:1.100.0-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS backend
+RUN apt-get update && apt-get install -y --no-install-recommends cmake clang && rm -rf /var/lib/apt/lists/*
+WORKDIR /source
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY src ./src
+RUN cargo build --release --locked --bin mailbridge
+
 FROM node:22.23.5-trixie-slim@sha256:f0960f8dc047f358e3fb428f36ccba21732194fa5f0cac849f401e63e62fb9e6 AS deps
 
 ENV DEBIAN_FRONTEND=noninteractive \
@@ -45,6 +53,8 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY --chown=node:node package*.json ./
 COPY --chown=node:node . .
+
+COPY --from=backend /source/target/release/mailbridge /app/mailbridge
 
 RUN chmod +x /app/entrypoint.sh
 

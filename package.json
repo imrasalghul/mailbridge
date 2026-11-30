@@ -7,11 +7,11 @@
     "node": ">=22.23.5"
   },
   "scripts": {
-    "setup": "node scripts/setup.js",
-    "plugins": "node scripts/plugins.js",
-    "queue": "node scripts/queue.js",
+    "setup": "node scripts/native.cjs setup",
+    "plugins": "node scripts/native.cjs plugins",
+    "queue": "node scripts/native.cjs queue",
     "start": "node server.js",
-    "test": "node --test"
+    "test": "node scripts/check-backend.cjs"
   },
   "dependencies": {
     "axios": "1.20.0",

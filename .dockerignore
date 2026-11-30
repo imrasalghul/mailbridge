@@ -27,3 +27,7 @@ wrangler.toml
 *.p12
 *.sqlite*
 *.db*
+/target/
+
+.agents/
+test-support/

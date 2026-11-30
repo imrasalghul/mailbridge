@@ -1,6 +1,6 @@
 # Mailbridge
 
-Mailbridge connects Cloudflare Email Routing to a private SMTP server. An Email Worker encrypts inbound mail, and the Node.js service decrypts and screens it before local delivery. The optional outbound relay sends trusted SMTP traffic through Cloudflare Email Service or a provider plugin.
+Mailbridge connects Cloudflare Email Routing to a private SMTP server. An Email Worker encrypts inbound mail, and the Rust backend decrypts and screens it before local delivery. The optional outbound relay sends trusted SMTP traffic through Cloudflare Email Service or a provider plugin.
 
 Use Docker Compose for a checkout or install the APT package on Debian or Ubuntu for a systemd service. The wiki covers deployment, configuration and troubleshooting. [Mailbridge Wiki](https://github.com/imrasalghul/mailbridge/wiki)
 
@@ -33,7 +33,7 @@ trusted CIDR-restricted SMTP client
 
 ## Quick Start
 
-For the Compose installation, you need Node.js 22.23.5 or newer, Docker with Compose, a private SMTP server and access to Cloudflare Email Routing, Workers, R2 and Queues. For a systemd installation, follow the [APT installation instructions](#debian-ubuntu-and-proxmox-mail-gateway).
+For the Compose installation, the host-side setup command requires Node.js 22.23.5 or newer, Rust 1.100 or newer with Cargo, CMake and a C/C++ toolchain. The deployment requires Docker with Compose, a private SMTP server and access to Cloudflare Email Routing, Workers, R2 and Queues. For a systemd installation, follow the [APT installation instructions](#debian-ubuntu-and-proxmox-mail-gateway).
 
 ```bash
 git clone https://github.com/imrasalghul/mailbridge.git
@@ -56,7 +56,7 @@ Use `docker logs -f mail-bridge` to follow startup and delivery. [Cloudflare set
 
 ## Upgrades and compatibility
 
-Fresh setup and `.env.example` select `MAILBRIDGE_BEHAVIOR_PROFILE=modern`. An existing installation without a profile setting stays on `legacy` after an upgrade or a setup rerun. Both profiles require the same Node.js version, authenticate webhook deliveries and encrypt stored mail. The legacy profile remains supported for at least the next three releases. Any later removal will be announced in advance.
+Fresh setup and `.env.example` select `MAILBRIDGE_BEHAVIOR_PROFILE=modern`. An existing installation without a profile setting stays on `legacy` after an upgrade or a setup rerun. Both profiles authenticate webhook deliveries and use the same queue, audit, and receipt formats as the 1.4.5 Node backend. When switching binaries, stop the old service and keep the data and secrets directories, queue master key, private key, environment, and plugin releases together. The legacy profile remains supported for at least the next three releases. Any later removal will be announced in advance.
 
 | Setting | Existing environment / `legacy` | Fresh setup / `modern` |
 | --- | --- | --- |
@@ -78,6 +78,8 @@ Restart Mailbridge after changing its environment. Setup also writes the Worker 
 Base64 handoff preserves 8-bit mail across transport. Later changes to signed headers or message bodies, including subject tagging and plugin transformations, can invalidate a DKIM signature.
 
 ## Managing plugins
+
+The Rust plugin host speaks the existing API v1 JSON-lines protocol. Existing JavaScript plugins run under Node in a child process or in the configured Docker sandbox. The compatibility hook uses the existing npm registry, package integrity checks, and scoped settings. Packaged installations include Node and npm.
 
 Cloudflare Email Service is built in. Setup offers SendGrid, Resend, Mailgun and community providers through separately published plugins. Install a trusted provider package and select its manifest ID in `RELAY_UPSTREAM_PROVIDER`. Inbound scanners handle reputation or classification. Middleware can change the envelope, replace the message or reject it before local delivery. Setup accepts exact npm package versions, prompts for their settings and checks the selected configuration before enabling them.
 
@@ -272,11 +274,14 @@ Acknowledge the old dead-letter entry after the Worker returns HTTP 202, which c
 ## Repository Layout
 
 ```text
-server.js          Main Node.js backend
+src/               Rust HTTP service, inbound pipeline and delivery orchestration
+crates/            Transport, store, plugin host, setup and shared components
+server.js          Node-compatible launcher for the Rust binary
 worker.js          Cloudflare Worker entrypoint
-lib/               Crypto, queue, filtering, transport, and provider modules
-test/              Node test suite
-scripts/setup.js   Interactive configuration generator
+lib/               JavaScript plugin compatibility code and 1.4.5 reference modules
+test/              Node and native process-level compatibility tests
+test-support/      Frozen 1.4.5 server entrypoint for differential tests
+scripts/native.cjs Source and packaged npm command launcher
 Dockerfile         Production image
 docker-compose.yml Local/runtime deployment
 entrypoint.sh       Container startup and process supervision
@@ -284,7 +289,9 @@ entrypoint.sh       Container startup and process supervision
 
 ## Development
 
-Contributors can run the test suite and validate the example Worker configuration from a checkout.
+From a checkout, install Rust 1.100 or newer, a C/C++ compiler, CMake, and Node.js 22.23.5 or newer. The npm commands build the native binary with the committed Cargo lockfile. The Docker and Debian packages carry a prebuilt binary.
+
+`npm test` runs the Rust workspace tests, compares the native server against the 1.4.5 fixtures, and runs the Node test suite. Set `MAILBRIDGE_TEST_DOCKER=true` with the runner image already pulled to exercise real plugin isolation.
 
 ```bash
 npm ci

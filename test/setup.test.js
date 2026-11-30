@@ -654,14 +654,14 @@ test('Debian setup leaves plugin ownership with root and accepts absent default 
   const commandLog = path.join(root, 'commands.log');
   const commands = {
     id: '#!/bin/sh\nprintf "0\\n"\n',
-    node: '#!/bin/sh\nexit 0\n',
+    mailbridge: '#!/bin/sh\nexit 0\n',
     systemctl: '#!/bin/sh\nexit 0\n',
     chown: '#!/bin/sh\nprintf "chown %s\\n" "$*" >> "$COMMAND_LOG"\n',
     chmod: '#!/bin/sh\nprintf "chmod %s\\n" "$*" >> "$COMMAND_LOG"\nfor argument do\n case "$argument" in */*) [ -e "$argument" ] || exit 1 ;; esac\ndone\n'
   };
   for (const [name, script] of Object.entries(commands)) fs.writeFileSync(path.join(bin, name), script, { mode: 0o755 });
   const wrapper = fs.readFileSync(path.join(__dirname, '..', 'packaging/debian/mailbridge-setup'), 'utf8').replaceAll('\r\n', '\n')
-    .replaceAll('/opt/mailbridge/node/bin/node', `${shellRoot}/bin/node`)
+    .replaceAll('/opt/mailbridge/app/mailbridge', `${shellRoot}/bin/mailbridge`)
     .replaceAll('/etc/mailbridge', `${shellRoot}/etc/mailbridge`)
     .replaceAll('/var/lib/mailbridge', `${shellRoot}/var/lib/mailbridge`);
   const executable = path.join(root, 'setup.sh');

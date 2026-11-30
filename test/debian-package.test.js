@@ -38,7 +38,7 @@ test('package scripts preserve configuration and queued mail across removal', ()
   assert.match(postinst, /-o root -g mailbridge -m 0750 \/var\/lib\/mailbridge\/plugins/);
   assert.doesNotMatch(postrm, /rm\s+-rf|rm\s+-r/);
   assert.match(postrm, /prevent accidental queued-mail loss/);
-  assert.match(setup, /scripts\/setup\.js --system/);
+  assert.match(setup, /app\/mailbridge setup --system/);
   assert.match(setup, /chmod 0600 .*mailbridge-r2-private\.pem/);
 });
 

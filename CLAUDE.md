@@ -4,7 +4,7 @@
 
 This file gives Claude Code and other coding agents concise instructions for working on Mailbridge.
 
-Mailbridge is a Node.js + Cloudflare Worker mail bridge. It receives inbound mail from Cloudflare Email Routing, stores encrypted handoff objects in R2, uses Cloudflare Queues for delivery, and forwards accepted mail to a local/private SMTP server. It can also expose a trusted SMTP relay that sends outbound mail through SendGrid, Resend, Mailgun, or Cloudflare Email Service.
+Mailbridge is a Rust + Cloudflare Worker mail bridge. It receives inbound mail from Cloudflare Email Routing, stores encrypted handoff objects in R2, uses Cloudflare Queues for delivery, and forwards accepted mail to a local/private SMTP server. It can also expose a trusted SMTP relay that sends outbound mail through SendGrid, Resend, Mailgun, or Cloudflare Email Service.
 
 ## High-Level Architecture
 
@@ -16,24 +16,25 @@ Cloudflare Email Routing
 -> Cloudflare Queue
 -> worker.js queue()
 -> POST /api/webhook/email on Mailbridge
--> server.js spam/reputation/AI pipeline
+-> Rust spam/reputation/classification pipeline
 -> local SMTP server
 
 Outbound:
 trusted SMTP client
--> server.js SMTP relay
+-> Rust SMTP relay
 -> upstream provider delivery module
 -> SendGrid / Resend / Mailgun / Cloudflare Email Service
 ```
 
 ## Main Files
 
-- `server.js` — main backend service.
+- `src/` and `crates/` — Rust backend and operator CLI.
+- `server.js` — npm-compatible launcher for the Rust binary.
 - `worker.js` — Cloudflare Worker for inbound email, queue processing, and Cloudflare Email Service send endpoint.
 - `entrypoint.sh` — container startup script. Starts SpamAssassin and optional `cloudflared`.
 - `Dockerfile` — image definition.
 - `docker-compose.yml` — local/container runtime definition.
-- `lib/` — processing modules.
+- `lib/` — API v1 JavaScript plugin and npm registry compatibility code and Node reference modules.
 - `test/` — Node test suite.
 - `.env.example` — safe environment template.
 

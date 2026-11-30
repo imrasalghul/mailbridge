@@ -1,0 +1,12 @@
+[package]
+name = "mailbridge-env"
+version = "1.4.5"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+regex = "1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
