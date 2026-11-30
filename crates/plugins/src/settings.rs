@@ -1,0 +1,338 @@
+//! Plugin host settings and the trusted read-only registry helper.
+
+use crate::{Entry, PluginError, Scope};
+use serde_json::{Value, json};
+use std::{
+    collections::HashMap,
+    env, fs,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::Arc,
+    time::Duration,
+};
+
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    process::Command,
+    sync::watch,
+};
+
+type Environment = HashMap<String, String>;
+
+pub(crate) struct Settings {
+    pub node: Option<PathBuf>,
+    pub env: Environment,
+    pub strict: bool,
+    pub max_concurrent: usize,
+    pub max_pending: usize,
+    pub wait_timeout: Duration,
+    pub timeout: Duration,
+    pub memory_mb: usize,
+    pub docker: bool,
+    pub image: String,
+    pub network: String,
+    helper: PathBuf,
+    pub(crate) directory: PathBuf,
+    pub(crate) registry: PathBuf,
+    pub(crate) config: PathBuf,
+    legacy_config: Value,
+}
+
+const DEFAULT_IMAGE: &str = "node:22.23.5-trixie-slim@sha256:f0960f8dc047f358e3fb428f36ccba21732194fa5f0cac849f401e63e62fb9e6";
+
+fn config_error(name: &str) -> PluginError {
+    PluginError::new("PLUGIN_CONFIG", format!("invalid {name}"))
+}
+
+pub(crate) fn executable(name: &str, path: &str) -> Option<PathBuf> {
+    let name = if cfg!(windows) && !name.ends_with(".exe") {
+        format!("{name}.exe")
+    } else {
+        name.into()
+    };
+    env::split_paths(path)
+        .filter(|p| !p.as_os_str().is_empty())
+        .map(|dir| dir.join(&name))
+        .find_map(|candidate| {
+            let file = fs::canonicalize(candidate).ok()?;
+            let meta = fs::metadata(&file).ok()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o111 == 0 {
+                    return None;
+                }
+            }
+            meta.is_file().then_some(file)
+        })
+}
+
+impl Settings {
+    pub(crate) fn from_env(data_dir: &Path, env: Environment) -> Result<Self, PluginError> {
+        #[cfg(windows)]
+        let env = {
+            let mut normalized = env;
+            if !normalized.contains_key("PATH") {
+                if let Some(path) = normalized
+                    .iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("PATH"))
+                    .map(|(_, path)| path.clone())
+                {
+                    normalized.insert("PATH".into(), path);
+                }
+            }
+            normalized
+        };
+        let value = |name: &str| env.get(name).map(String::as_str).filter(|s| !s.is_empty());
+        let modern = match value("MAILBRIDGE_BEHAVIOR_PROFILE")
+            .unwrap_or("legacy")
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "modern" => true,
+            "legacy" => false,
+            _ => return Err(config_error("MAILBRIDGE_BEHAVIOR_PROFILE")),
+        };
+        let strict = match value("MAILBRIDGE_PLUGIN_STRICT")
+            .map(str::to_ascii_lowercase)
+            .as_deref()
+        {
+            None => modern,
+            Some("true" | "1" | "yes" | "on") => true,
+            Some("false" | "0" | "no" | "off") => false,
+            _ => return Err(config_error("MAILBRIDGE_PLUGIN_STRICT")),
+        };
+        let integer = |name: &str, default, limit: usize| -> Result<usize, PluginError> {
+            let Some(raw) = env.get(name) else {
+                return Ok(default);
+            };
+            let raw = raw.trim();
+            if raw.is_empty() {
+                return Ok(0);
+            }
+            let number = raw.parse::<f64>().map_err(|_| config_error(name))?;
+            if !number.is_finite() || number < 0.0 || number.fract() != 0.0 || number > limit as f64
+            {
+                return Err(config_error(name));
+            }
+            Ok(number as usize)
+        };
+        let path = |name, fallback: &str| {
+            value(name)
+                .map(PathBuf::from)
+                .unwrap_or_else(|| data_dir.join(fallback))
+        };
+        let directory = path("MAILBRIDGE_PLUGIN_DIR", "plugins");
+        let registry = path("MAILBRIDGE_PLUGIN_LOCKFILE", "plugins.lock.json");
+        let config = path("MAILBRIDGE_PLUGIN_CONFIG_FILE", "plugins.config.json");
+        let docker = match value("MAILBRIDGE_PLUGIN_SANDBOX").unwrap_or("process") {
+            "process" => false,
+            "docker" => true,
+            _ => return Err(config_error("MAILBRIDGE_PLUGIN_SANDBOX")),
+        };
+        let image = value("MAILBRIDGE_PLUGIN_DOCKER_IMAGE").unwrap_or(DEFAULT_IMAGE);
+        let network = value("MAILBRIDGE_PLUGIN_DOCKER_NETWORK").unwrap_or("none");
+        if docker {
+            let allowed_name = |s: &str, chars: &str| {
+                s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                    && s.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || chars.contains(char::from(b)))
+            };
+            if !image.split_once("@sha256:").is_some_and(|(name, hash)| {
+                allowed_name(name, "._:/-")
+                    && hash.len() == 64
+                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            }) {
+                return Err(config_error("MAILBRIDGE_PLUGIN_DOCKER_IMAGE"));
+            }
+            if !allowed_name(network, "_.-")
+                || matches!(network.to_ascii_lowercase().as_str(), "host" | "container")
+            {
+                return Err(config_error("MAILBRIDGE_PLUGIN_DOCKER_NETWORK"));
+            }
+        }
+        let alongside = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|p| p.join("lib/plugin-snapshot.js")));
+        let helper = alongside
+            .into_iter()
+            .chain([
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("../../lib/plugin-snapshot.js"),
+                PathBuf::from("/opt/mailbridge/app/lib/plugin-snapshot.js"),
+                PathBuf::from("/app/lib/plugin-snapshot.js"),
+            ])
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| PathBuf::from("/opt/mailbridge/app/lib/plugin-snapshot.js"));
+        let bundled = PathBuf::from("/opt/mailbridge/node/bin/node");
+        let node = if helper.starts_with("/opt/mailbridge") && bundled.is_file() {
+            Some(bundled)
+        } else {
+            executable(
+                if cfg!(windows) { "node.exe" } else { "node" },
+                value("PATH").unwrap_or_default(),
+            )
+        };
+        let safe_int = 9_007_199_254_740_991_u64.min(usize::MAX as u64) as usize;
+        let mut settings = Self {
+            node,
+            strict,
+            max_concurrent: integer(
+                "MAILBRIDGE_PLUGIN_MAX_CONCURRENT",
+                if strict { 4 } else { 0 },
+                safe_int,
+            )?,
+            max_pending: integer("MAILBRIDGE_PLUGIN_MAX_PENDING", 100, safe_int)?,
+            wait_timeout: Duration::from_millis(integer(
+                "MAILBRIDGE_PLUGIN_WAIT_TIMEOUT_MS",
+                15000,
+                i32::MAX as usize,
+            )? as u64),
+            timeout: Duration::from_millis(integer(
+                "MAILBRIDGE_PLUGIN_TIMEOUT_MS",
+                15000,
+                i32::MAX as usize,
+            )? as u64),
+            memory_mb: integer(
+                "MAILBRIDGE_PLUGIN_MEMORY_MB",
+                if strict { 128 } else { 0 },
+                safe_int,
+            )?,
+            docker,
+            image: image.into(),
+            network: network.into(),
+            directory,
+            registry,
+            config,
+            helper,
+            legacy_config: json!({}),
+            env,
+        };
+        if !strict
+            && let Ok(Some(text)) = mailbridge_env::read_optional(&settings.config, true)
+            && let Ok(config) = serde_json::from_str::<Value>(&text)
+            && config
+                .as_object()
+                .is_some_and(|m| m.values().all(Value::is_object))
+        {
+            settings.legacy_config = config;
+        }
+        Ok(settings)
+    }
+
+    fn empty_registry(&self) -> bool {
+        // The default installation has neither registry nor release tree. Check both
+        // on every operation so an external CLI activation takes effect immediately.
+        match self.registry.symlink_metadata() {
+            Err(error) if error.kind() == ErrorKind::NotFound => {
+                let empty = match fs::read_dir(&self.directory) {
+                    Ok(mut entries) => entries.next().is_none(),
+                    Err(e) => e.kind() == ErrorKind::NotFound,
+                };
+                if empty {
+                    return true;
+                }
+            }
+            Ok(metadata) if metadata.is_file() && metadata.len() <= 256 => {
+                // Fresh modern setup publishes an explicit empty registry.
+                // Even a tiny corrupted or unsupported registry must follow
+                // normal availability policy instead of bypassing inspection.
+                if let Ok(Some(text)) = mailbridge_env::read_optional(&self.registry, !self.strict)
+                    && let Ok(value) = serde_json::from_str::<Value>(&text)
+                    && value["apiVersion"].as_f64() == Some(1.0)
+                    && value["plugins"].as_object().is_some_and(|p| p.is_empty())
+                {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    pub(crate) async fn inspect(
+        self: &Arc<Self>,
+        scope: Scope<'_>,
+        closing: watch::Receiver<bool>,
+    ) -> Result<Vec<Entry>, PluginError> {
+        let settings = self.clone();
+        if tokio::task::spawn_blocking(move || settings.empty_registry())
+            .await
+            .map_err(|_| unavailable())?
+        {
+            return Ok(Vec::new());
+        }
+        self.helper_request(&json!({
+            "strict": self.strict, "pluginDirectory":self.directory, "lockfilePath":self.registry,
+            "configFile":self.config, "legacyConfig":self.legacy_config, "scope":match scope {
+                Scope::All => json!("all"), Scope::Inbound => json!("inbound"), Scope::Provider(id) => json!({"provider":id})
+            }
+        }),Some(closing)).await
+    }
+
+    pub(super) async fn read_helper<T: serde::de::DeserializeOwned>(
+        &self,
+        request: &Value,
+    ) -> Result<T, PluginError> {
+        self.helper_request(request, None).await
+    }
+
+    async fn helper_request<T: serde::de::DeserializeOwned>(
+        &self,
+        request: &Value,
+        mut closing: Option<watch::Receiver<bool>>,
+    ) -> Result<T, PluginError> {
+        let mut child =
+            Command::new(self.node.as_deref().ok_or_else(unavailable)?)
+                .arg(&self.helper)
+                .env_clear()
+                .envs(self.env.iter().filter(|(k, _)| {
+                    !k.starts_with("NODE_") || k.as_str() == "NODE_EXTRA_CA_CERTS"
+                }))
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null())
+                .kill_on_drop(true)
+                .spawn()
+                .map_err(|_| unavailable())?;
+        let mut stdin = child.stdin.take().ok_or_else(unavailable)?;
+        let mut stdout = child.stdout.take().ok_or_else(unavailable)?;
+        let bytes = serde_json::to_vec(request).map_err(|_| unavailable())?;
+        let exchange = async {
+            let write = async move {
+                stdin.write_all(&bytes).await?;
+                drop(stdin);
+                Ok(())
+            };
+            let read = async move {
+                let mut out = Vec::new();
+                stdout.read_to_end(&mut out).await?;
+                Ok(out)
+            };
+            tokio::try_join!(write, read, child.wait())
+        };
+        let stopped = async {
+            if let Some(signal) = &mut closing {
+                let _ = signal.wait_for(|stopped| *stopped).await;
+            } else {
+                std::future::pending::<()>().await;
+            }
+        };
+        let ((), out, status) = tokio::select! {
+            biased;
+            _ = stopped => {let _=child.kill().await; return Err(unavailable());},
+            value = exchange => value.map_err(|_|unavailable())?,
+        };
+        if !status.success() {
+            return Err(unavailable());
+        }
+        serde_json::from_slice(&out).map_err(|_| unavailable())
+    }
+}
+
+pub(super) fn unavailable() -> PluginError {
+    PluginError::new(
+        "PLUGIN_INSPECTION",
+        "plugin integrity inspection unavailable",
+    )
+}

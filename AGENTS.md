@@ -3,7 +3,7 @@ Read CLAUDE.md as well.
 
 ## Project: Mailbridge
 
-Mailbridge is a Node.js mail bridge that connects Cloudflare Email Workers to a private/local SMTP server for inbound mail and can also relay trusted outbound SMTP traffic to provider APIs.
+Mailbridge is a Rust mail bridge that connects Cloudflare Email Workers to a private/local SMTP server for inbound mail and can also relay trusted outbound SMTP traffic to provider APIs.
 
 This repository contains backend runtime code, Cloudflare edge code, middleware-style processing modules, Docker packaging, and tests. It does not contain a browser frontend.
 
@@ -11,7 +11,8 @@ This repository contains backend runtime code, Cloudflare edge code, middleware-
 
 ```text
 .
-├── server.js                 # Main Node.js backend service
+├── src/ and crates/          # Rust runtime, CLI and plugin host
+├── server.js                 # npm-compatible launcher
 ├── worker.js                 # Cloudflare Worker edge entrypoint
 ├── entrypoint.sh             # Container startup script
 ├── Dockerfile                # Container image definition
@@ -25,30 +26,11 @@ This repository contains backend runtime code, Cloudflare edge code, middleware-
 
 ## Backend
 
-The backend is the Node.js service started by:
-
-```bash
-npm start
-```
-
-The package entrypoint is:
-
-```text
-server.js
-```
-
-The backend uses:
-
-- Express for the HTTP webhook and health endpoint
-- smtp-server for the optional local SMTP relay
-- nodemailer for local SMTP delivery
-- sqlite3 for audit and queue metadata
-- mailparser and provider-specific modules for outbound preparation
-- OpenAI SDK only when optional AI classification is enabled
+The Rust binary provides the backend and operator CLI. Start a source checkout with `npm start` or `cargo run --locked -- start`. Axum handles HTTP, Tokio runs asynchronous work, and the store uses SQLite. The Rust plugin host executes existing API v1 JavaScript plugins through Node or the configured Docker sandbox. npm registry and plugin integrity operations use the compatibility helpers in `lib/`.
 
 ### Backend responsibilities
 
-`server.js` wires together the runtime:
+`src/bridge.rs` wires together the runtime:
 
 - loads `.env`
 - starts the HTTP listener on `PORT`, default `3090`
@@ -113,7 +95,7 @@ env.EMAIL.send(...)
 
 ## Middleware and Processing Modules
 
-The `lib/` directory contains most processing modules. Treat these as composable backend middleware, even when they are not Express middleware.
+The Rust implementation lives in `src/` and `crates/`. The JavaScript modules in `lib/` supply the npm plugin compatibility hook and comparison fixtures.
 
 Important module categories:
 

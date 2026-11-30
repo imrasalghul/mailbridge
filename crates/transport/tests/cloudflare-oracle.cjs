@@ -1,0 +1,53 @@
+// Generate synthetic MIME inputs and the payloads produced by the repository's Node runtime.
+const { createCloudflareDelivery } = require('../../../lib/cloudflare-delivery');
+const envelope = ['Visible@example.com', 'copy@example.com', 'hidden@example.com'];
+const crlf = lines => lines.join('\r\n');
+const alternatives = crlf([
+  'Content-Type: multipart/alternative; boundary="A"', '', '--A', 'Content-Type: text/plain; charset=iso-8859-1',
+  'Content-Transfer-Encoding: quoted-printable', '', 'R=E9sum=E9', '--A', 'Content-Type: text/html; charset=utf-8',
+  '', '<p>Résumé</p>', '--A--', ''
+]);
+const examples = [
+  ['empty', ''],
+  ['headerless', 'some text without headers'],
+  ['malformed', 'Subject: Bad\r\n: Broken header\r\nContent-Type: multipart/mixed; boundary=unused\r\n\r\narbitrary text'],
+  ['plain', 'From: sender@example.com\r\nTo: visible@example.com\r\nSubject: hi\r\n\r\na\r\nb\r\n'],
+  ['addresses', crlf(['To: Partners: "Visible, A" <visible@example.com>;', 'Cc: "Folded name"', ' <copy@example.com>', 'From: =?UTF-8?Q?Jos=C3=A9?= <sender@example.com>', 'Reply-To: "Reply, Desk" <reply@example.com>', 'X-Trail: aa', '  bb', '', 'message'])],
+  ['encoded', crlf(['Subject: =?UTF-8?Q?M=C3=BCnchen?= =?UTF-8?Q?_Gr=C3=BC=C3=9Fe?=', 'Content-Type: text/plain; charset=windows-1252','Content-Transfer-Encoding: quoted-printable','','R=E9sum=E9 =80'])],
+  ['related', crlf(['Content-Type: multipart/related; boundary=x','','--x','Content-Type: text/html','','<p>Hello <b>there</b></p><img src="cid:logo"><img src="data:image/jpeg;base64,AQ==">','--x','Content-Type: image/png','Content-ID: <logo>','Content-Disposition: inline; filename=logo.png','Content-Transfer-Encoding: base64','','AQID','--x--',''])],
+  ['html', crlf(['Content-type: text/html','','<h1>Header</h1><p>Hello <b>there</b></p><p><a href="https://example.com">contact</a><br><img src="cid:logo" alt="Logo"></p>'])],
+  ['nested', crlf(['Content-Type: multipart/mixed; boundary=M','','--M',alternatives,'--M','Content-Type: application/pdf','Content-Disposition: attachment; filename="doc.pdf"','Content-Transfer-Encoding: base64','','AP8B','--M--',''])],
+  ['mixed', crlf(['Content-Type: multipart/mixed; boundary=M','','--M','Content-Type: text/plain','','hello & <body>','--M','Content-Type: text/html','','<p>html</p>','--M--',''])],
+  ['headers', crlf(['To: visible@example.com','Cc: copy@example.com','X-Trail: one','X-Trail: two','X-Test: =?UTF-8?B?8J+SlQ==?=','X-Priority: 1','In-Reply-To: parent@example.com','References: a@example.com','  <b@example.com>','References: c@example.com','','thread'])],
+  ['blind-retry', crlf(['To: visible@example.com','Cc: copy@example.com','','only blind recipient should remain']), ['hidden@example.com']],
+  ['attachment-charset', crlf(['Content-Type: multipart/mixed; boundary=x','','--x','Content-Type: text/plain','','body','--x','Content-Type: text/plain; charset=iso-8859-1','Content-Disposition: attachment; filename=iso.txt','Content-Transfer-Encoding: quoted-printable','','R=E9sum=E9','--x--',''])],
+  ['sniff-filename', crlf(['Content-Type: application/octet-stream','Content-Disposition: attachment; filename=image.jpg','Content-Transfer-Encoding: base64','','AP8B'])],
+  ['forwarded', crlf(['Content-Type: multipart/mixed; boundary=x','','--x','Content-Type: text/plain','','forward','--x','Content-Type: message/rfc822','Content-Disposition: attachment; filename=forward.eml','','From: a@example.com','Subject: Inner','','nested body','--x--',''])],
+  ['duplicate-to', crlf(['To: visible@example.com','To: copy@example.com','','duplicate'])],
+  ['blank-header', crlf(['To: <visible@example.com>', '', '', '', 'last'])],
+  ...[
+    ['blockquote','<h1>Alert</h1><blockquote><p>first</p><p>second</p></blockquote><p>done</p>'],
+    ['html-list','<p>Hello</p><ol start=2><li>A</li><li>B</li></ol><ul><li>One<ul><li>nested</li></ul></li></ul>'],
+    ['html-table','<table><tr><td>Hello</td><td>world</td></tr><tr><td>A</td><td>B</td></tr></table>'],
+    ['html-links','<p><a href="mailto:foo@example.com">Mail us</a> <a href="#foo">Jump</a> <img src="data:image/png;base64,AQ==" alt="logo"></p>'],
+    ['html-pre','<p>a &nbsp; b ü 🐱</p><pre>  a\n b  </pre>'],
+    ['empty-anchor','<a href="https://example.com">a</a>/<a href="https://example.net"></a>'],
+    ['empty-block','<p>A</p><div> </div><p>B</p>']
+  ].map(([name,html])=>[name,crlf(['Content-Type: text/html; charset=utf-8','',html])]),
+  ['html-depth-limit',crlf(['Content-Type: text/html','','<span>'.repeat(1001)+'text'+'</span>'.repeat(1001)])],
+  ['mixed-unicode',crlf(['Content-Type: multipart/mixed; boundary=M','','--M','Content-Type:text/plain; charset=utf-8','','Résumé Å ø © ü ` < > 🐱 ≂̸ =⃥','--M','Content-Type:text/html','','<p>body</p>','--M--',''])],
+  ['missing-boundary', crlf(['MIME-Version: 1.0','Content-Type: multipart/alternative','','unparsed text'])],
+];
+(async () => {
+  const corpus = [];
+  for (const [name, raw, to = envelope] of examples) {
+    let payload;
+    const deliver = createCloudflareDelivery({
+      workerUrl:'https://unused.invalid', webhookSecret:'fixture-only', injectHeaders:false,
+      httpClient:{ async post(_url, data) { payload=data; return { status:200,data:{} }; } }
+    });
+    await deliver('fallback@example.com', to, Buffer.from(raw));
+    corpus.push({name,raw,to,payload});
+  }
+  process.stdout.write(JSON.stringify(corpus));
+})().catch(e=>{ console.error(e); process.exitCode=1; });

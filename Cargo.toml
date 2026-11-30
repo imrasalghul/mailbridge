@@ -1,0 +1,37 @@
+[workspace]
+resolver = "3"
+members = [".", "crates/*"]
+
+[package]
+name = "mailbridge"
+version = "1.4.5"
+edition = "2024"
+rust-version = "1.100"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+anyhow = "1"
+aws-lc-rs = "1.19"
+axum = "0.8"
+base64 = "0.22"
+hex = "0.4"
+httpdate = "1"
+mailbridge-env = { path = "crates/env" }
+mailbridge-keys = { path = "crates/keys" }
+mailbridge-plugins = { path = "crates/plugins" }
+mailbridge-setup = { path = "crates/setup" }
+mailbridge-store = { path = "crates/store" }
+mailbridge-transport = { path = "crates/transport" }
+memchr = "2"
+mime = "0.3"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-native-roots"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["full"] }
+tower-http = { version = "0.6", features = ["decompression-gzip", "decompression-deflate", "decompression-br", "decompression-zstd"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zeroize = "1"

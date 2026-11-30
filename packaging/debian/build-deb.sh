@@ -61,6 +61,9 @@ cp -a "${build_dir}/node-v${node_version}-linux-${node_arch}/." "$node_dir/"
 rm -rf -- "${node_dir}/include" "${node_dir}/share"
 install -m 0644 "${build_dir}/node-v${node_version}-linux-${node_arch}/LICENSE" "${stage_dir}/usr/share/doc/mailbridge/nodejs-LICENSE"
 
+cargo build --manifest-path "$repo_dir/Cargo.toml" --locked --release --target-dir "$build_dir/cargo-target" --bin mailbridge
+install -m 0755 "$build_dir/cargo-target/release/mailbridge" "$app_dir/mailbridge"
+
 install -m 0644 "$repo_dir/package.json" "$repo_dir/package-lock.json" "$app_dir/"
 cp -a "$repo_dir/lib" "$repo_dir/scripts" "$app_dir/"
 install -m 0644 "$repo_dir/server.js" "$repo_dir/worker.js" "$app_dir/"

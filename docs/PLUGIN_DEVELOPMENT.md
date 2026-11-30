@@ -2,6 +2,8 @@
 
 A Mailbridge plugin is a Node.js program in an npm package. Mailbridge starts the program for one operation, sends one JSON line on stdin, closes stdin and reads one JSON line from stdout. Once the program exits, that invocation is over. A second message, a delivery retry and a health check each get a fresh process.
 
+The Rust backend implements API v1. Existing npm packages keep their entrypoint, manifest, lockfile, and JSON request and response frames. The host resolves the selected release and its scoped settings once per message. A plugin upgrade takes effect on subsequent messages while the current message finishes with the release it selected.
+
 Choose the plugin type according to where you need to act.
 
 | Type | When Mailbridge calls it | What it decides |
