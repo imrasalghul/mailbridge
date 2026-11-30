@@ -1,5 +1,6 @@
 //! Pooled raw SMTP delivery to the configured local mail server.
 use crate::{TransportError, flag, optional, setting, tls, wire::Wire};
+use indexmap::IndexSet;
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,6 +53,9 @@ fn smtp_mailbox(address: &str) -> Cow<'_, str> {
     if address.is_ascii() && !domain.bytes().any(|byte| byte.is_ascii_uppercase()) {
         return Cow::Borrowed(address);
     }
+    if domain.starts_with('[') && domain.ends_with(']') {
+        return Cow::Owned(format!("{local}@{}", domain.to_ascii_lowercase()));
+    }
     let Ok(ascii) = idna::domain_to_ascii_strict(domain) else {
         return Cow::Borrowed(address);
     };
@@ -65,6 +69,106 @@ fn smtp_mailbox(address: &str) -> Cow<'_, str> {
     } else {
         Cow::Owned(format!("{local}@{normalized}"))
     }
+}
+
+fn invalid_envelope() -> TransportError {
+    TransportError::smtp("EENVELOPE", None, "invalid SMTP envelope")
+}
+
+fn append_mailbox(
+    addresses: &mut IndexSet<String>,
+    value: &str,
+    bracketed: bool,
+) -> Result<(), TransportError> {
+    let mut address = value.trim();
+    if address.is_empty() {
+        return Ok(());
+    }
+    // A bare display phrase has no mailbox. With an unbracketed addr-spec,
+    // the other words are display text (the legacy explicit-envelope parser).
+    if !bracketed && !address.starts_with('"') && address.contains(char::is_whitespace) {
+        let mut candidates = address.split_whitespace().filter(|word| word.contains('@'));
+        let Some(candidate) = candidates.next() else {
+            return Ok(());
+        };
+        if candidates.next().is_some() {
+            return Err(invalid_envelope());
+        }
+        address = candidate;
+    }
+    if address.contains(['<', '>', '\t']) {
+        return Err(invalid_envelope());
+    }
+    addresses.insert(smtp_mailbox(address).into_owned());
+    Ok(())
+}
+
+// Middleware and old queue rows may contain a formatted mailbox list. Keep
+// quoted local parts and domain literals intact while discarding display names.
+fn envelope_mailboxes(input: &str) -> Result<IndexSet<String>, TransportError> {
+    let mut addresses = IndexSet::new();
+    let mut entry = String::new();
+    let mut closing = None;
+    let mut comments = 0usize;
+    let mut escaped = false;
+    let mut angled = false;
+    let mut closed = false;
+    for c in input.chars().chain(std::iter::once(',')) {
+        if c.is_control() && c != '\t' {
+            return Err(invalid_envelope());
+        }
+        if comments != 0 {
+            if escaped {
+                escaped = false;
+            } else {
+                match c {
+                    '\\' => escaped = true,
+                    '(' => comments += 1,
+                    ')' => comments -= 1,
+                    _ => {}
+                }
+            }
+        } else if let Some(end) = closing {
+            entry.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == end {
+                closing = None;
+            }
+        } else {
+            match c {
+                '(' => comments = 1,
+                ',' | ';' if !angled => {
+                    append_mailbox(&mut addresses, &entry, closed)?;
+                    entry.clear();
+                    closed = false;
+                }
+                _ if closed && c.is_whitespace() => {}
+                _ if closed => return Err(invalid_envelope()),
+                '"' | '[' => {
+                    closing = Some(if c == '"' { '"' } else { ']' });
+                    entry.push(c);
+                }
+                '<' if !angled => {
+                    entry.clear();
+                    angled = true;
+                }
+                '>' if angled => {
+                    angled = false;
+                    closed = true;
+                }
+                '<' | '>' => return Err(invalid_envelope()),
+                ':' if !angled && !entry.contains('@') => entry.clear(), // group name
+                _ => entry.push(c),
+            }
+        }
+    }
+    if comments != 0 || closing.is_some() || angled {
+        return Err(invalid_envelope());
+    }
+    Ok(addresses)
 }
 
 impl LocalMail {
@@ -108,21 +212,16 @@ impl LocalMail {
         })))
     }
 
-    /// Deliver exactly one envelope recipient. An empty sender is a valid return path.
+    /// Deliver to the envelope recipients. An empty sender is a valid return path.
     pub async fn deliver(&self, from: &str, to: &str, raw: &[u8]) -> Result<(), TransportError> {
-        let (from, to) = (from.trim(), to.trim());
-        if to.is_empty()
-            || [from, to]
-                .iter()
-                .any(|s| s.contains(['\r', '\n', '<', '>', '\0']))
-        {
-            return Err(TransportError::smtp(
-                "EENVELOPE",
-                None,
-                "invalid SMTP envelope",
-            ));
+        let from = envelope_mailboxes(from)?
+            .into_iter()
+            .next()
+            .unwrap_or_default();
+        let recipients = envelope_mailboxes(to)?;
+        if recipients.is_empty() {
+            return Err(invalid_envelope());
         }
-        let (from, to) = (smtp_mailbox(from), smtp_mailbox(to));
         let _slot = self
             .0
             .slots
@@ -143,7 +242,8 @@ impl LocalMail {
                 None => break self.connect().await?,
             }
         };
-        let utf8 = (!from.is_ascii() || !to.is_ascii()) && session.has("SMTPUTF8");
+        let utf8 = session.has("SMTPUTF8")
+            && (!from.is_ascii() || recipients.iter().any(|to| !to.is_ascii()));
         session
             .command(
                 &format!("MAIL FROM:<{from}>{}", if utf8 { " SMTPUTF8" } else { "" }),
@@ -151,9 +251,29 @@ impl LocalMail {
                 "EENVELOPE",
             )
             .await?;
-        session
-            .command(&format!("RCPT TO:<{to}>"), 2, "EENVELOPE")
-            .await?;
+        let mut accepted = false;
+        let mut rejection: Option<TransportError> = None;
+        for to in recipients {
+            match session
+                .command(&format!("RCPT TO:<{to}>"), 2, "EENVELOPE")
+                .await
+            {
+                Ok(_) => accepted = true,
+                Err(error) if error.status.is_none() || error.status == Some(421) => {
+                    return Err(error);
+                }
+                Err(error) => {
+                    // Nodemailer reports the first deferral if every RCPT failed.
+                    // Otherwise the last permanent rejection decides the result.
+                    if rejection.as_ref().is_none_or(|previous| previous.permanent) {
+                        rejection = Some(error);
+                    }
+                }
+            }
+        }
+        if !accepted {
+            return Err(rejection.unwrap_or_else(invalid_envelope));
+        }
         session.command("DATA", 3, "EMESSAGE").await?;
         session
             .wire
@@ -331,6 +451,109 @@ mod tests {
             b"..a\r\n..b\r\n..c\r\n\xff\r\n.\r\n"
         );
         assert_eq!(smtp_data(b""), b"\r\n.\r\n");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires npm ci for the Nodemailer SMTP comparison"]
+    async fn formatted_envelopes_and_partial_rejections_match_nodemailer() {
+        let sender = r#""Bridge, Admin" <sender@bücher.example>"#;
+        for (recipients, status) in [
+            ("Help Desk <dest@example.invalid>", 250),
+            (
+                "Help Desk dest@example.invalid, postmaster, old@[IPv6:2001:db8::1]",
+                250,
+            ),
+            (
+                r#"Team: "Last, First" <good@example.invalid>, good@example.invalid, "A, B"@example.invalid;"#,
+                250,
+            ),
+            (
+                "Old Desk <reject@example.invalid>, New Desk <deliver@example.invalid>",
+                250,
+            ),
+            ("deliver@example.invalid, defer@example.invalid", 250),
+            ("defer@example.invalid, reject@example.invalid", 450),
+            ("reject@example.invalid, gone@example.invalid", 551),
+        ] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let mut transcripts = Vec::new();
+                for _ in 0..2 {
+                    let mut wire =
+                        Wire::new(listener.accept().await.unwrap().0, Duration::from_secs(5));
+                    wire.write(b"220 ready\r\n").await.unwrap();
+                    let mut commands = Vec::new();
+                    while let Ok(line) = wire.line(2048).await {
+                        let command = String::from_utf8(line.bytes).unwrap();
+                        let reply = if command.starts_with("EHLO ") || command == "RSET\r\n" {
+                            "250 ready"
+                        } else if command == "QUIT\r\n" {
+                            break;
+                        } else {
+                            commands.push(command.clone());
+                            match command.as_str() {
+                                "RCPT TO:<reject@example.invalid>\r\n" => "550 No mailbox",
+                                "RCPT TO:<gone@example.invalid>\r\n" => "551 Gone",
+                                "RCPT TO:<defer@example.invalid>\r\n" => "450 Busy",
+                                "DATA\r\n" => {
+                                    wire.write(b"354 continue\r\n").await.unwrap();
+                                    while wire.line(2048).await.unwrap().bytes != b".\r\n" {}
+                                    wire.write(b"250 accepted\r\n").await.unwrap();
+                                    break;
+                                }
+                                _ => "250 OK",
+                            }
+                        };
+                        wire.write(format!("{reply}\r\n").as_bytes()).await.unwrap();
+                    }
+                    transcripts.push(commands);
+                }
+                transcripts
+            });
+            let node = tokio::task::spawn_blocking(move || {
+                std::process::Command::new("node")
+                    .arg(
+                        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                            .join("tests/local-oracle.cjs"),
+                    )
+                    .args([&port.to_string(), sender, recipients])
+                    .output()
+                    .unwrap()
+            })
+            .await
+            .unwrap();
+            assert!(
+                node.status.success(),
+                "{}",
+                String::from_utf8_lossy(&node.stderr)
+            );
+            assert_eq!(
+                String::from_utf8(node.stdout).unwrap().trim(),
+                status.to_string()
+            );
+
+            let local = LocalMail::new(
+                "127.0.0.1".into(),
+                port,
+                "localhost".into(),
+                false,
+                false,
+                false,
+                None,
+            )
+            .unwrap();
+            let result = local
+                .deliver(sender, recipients, b"Subject: fixture\r\n\r\nbody")
+                .await;
+            assert_eq!(
+                result.map(|_| 250).unwrap_or_else(|e| e.status.unwrap()),
+                status,
+                "{recipients}"
+            );
+            let transcripts = server.await.unwrap();
+            assert_eq!(transcripts[0], transcripts[1], "{recipients}");
+        }
     }
 
     #[tokio::test]
