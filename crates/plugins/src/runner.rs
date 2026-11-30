@@ -149,12 +149,10 @@ fn command(s: &Settings, e: &Entry) -> Result<(Command, Option<String>), PluginE
             .arg(mounted(&entrypoint)?);
         (cmd, Some(name))
     } else {
-        let mut cmd = Command::new(
-            s.node
-                .as_deref()
-                .ok_or_else(|| e.error("PLUGIN_START", "could not start Node"))?,
-        );
-        cmd.env_clear().env("PATH", path).args(heap).arg(entrypoint);
+        let mut cmd = s
+            .node_command()
+            .ok_or_else(|| e.error("PLUGIN_START", "could not start Node"))?;
+        cmd.env("PATH", path).args(heap).arg(entrypoint);
         (cmd, None)
     };
     cmd.envs(vars)

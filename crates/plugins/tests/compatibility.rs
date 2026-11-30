@@ -353,6 +353,47 @@ exec sleep 10
 }
 
 #[tokio::test]
+async fn a_process_plugin_can_open_a_loopback_socket_with_scoped_environment() {
+    let temp = fixture();
+    let data = temp.path();
+    install(data, "relay", "provider", "", "100", "fail-closed");
+    let host = host(
+        data,
+        &[
+            ("NODE_OPTIONS", "--unknown-fixture-option"),
+            ("nOdE_oPtIoNs", "--unknown-fixture-option"),
+        ],
+    );
+    let result = host
+        .snapshot(Scope::Provider("relay"))
+        .await
+        .unwrap()
+        .deliver("relay", "socket", json!({"mode":"local-socket"}))
+        .await
+        .unwrap();
+    assert_eq!(result["listening"], true);
+    assert_eq!(result["usableTempDir"], true);
+    assert_eq!(result["hostSecret"], false);
+}
+
+#[tokio::test]
+async fn missing_registry_runtime_reports_the_stage_without_registry_data() {
+    let temp = fixture();
+    fs::write(
+        temp.path().join("plugins.lock.json"),
+        "private fixture text",
+    )
+    .unwrap();
+    let host = host(temp.path(), &[("PATH", "")]);
+    let error = host.snapshot(Scope::All).await.err().unwrap();
+    assert_eq!(error.code, "PLUGIN_INSPECTION");
+    assert_eq!(
+        error.to_string(),
+        "plugin integrity inspection unavailable: Node runtime not found"
+    );
+}
+
+#[tokio::test]
 async fn fresh_modern_registry_is_usable_without_a_node_installation() {
     let temp = fixture();
     let data = temp.path();
