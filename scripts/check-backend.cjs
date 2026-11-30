@@ -2,6 +2,7 @@
 const { spawnSync } = require('node:child_process');
 const fs = require('node:fs');
 const path = require('node:path');
+const { buildBinary } = require('./native.cjs');
 
 const root = path.resolve(__dirname, '..');
 const env = { ...process.env };
@@ -16,9 +17,7 @@ function run(executable, args, settings = env) {
 }
 
 run('cargo', ['test', '--workspace', '--locked', '--', '--include-ignored']);
-run('cargo', ['build', '--locked', '--bin', 'mailbridge']);
-const binary = path.resolve(root, env.CARGO_TARGET_DIR || 'target', 'debug',
-  process.platform === 'win32' ? 'mailbridge.exe' : 'mailbridge');
+const binary = buildBinary(root, { env });
 const args = process.argv.slice(2);
 if (!args.length) {
   const reference = { ...env };
