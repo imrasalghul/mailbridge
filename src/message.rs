@@ -71,16 +71,20 @@ fn decode(s: &str) -> Vec<u8> {
         .decode(bytes)
         .unwrap_or_default()
 }
+pub(crate) fn json_truthy(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(false) => false,
+        Value::String(s) => !s.is_empty(),
+        Value::Number(n) => n.as_f64() != Some(0.0),
+        _ => true,
+    }
+}
+
 pub fn envelope(value: &Value) -> bool {
     value.is_object()
         && ["version", "algorithm", "wrappedKey", "iv", "ciphertext"]
             .iter()
-            .all(|k| match &value[*k] {
-                Value::Null | Value::Bool(false) => false,
-                Value::String(s) => !s.is_empty(),
-                Value::Number(n) => n.as_f64() != Some(0.0),
-                _ => true,
-            })
+            .all(|k| json_truthy(&value[*k]))
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum DecryptError {

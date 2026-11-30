@@ -134,6 +134,7 @@ impl Screening {
     pub fn annotate(&self, raw: &[u8], binary: bool, verdict: Verdict<'_>) -> Vec<u8> {
         let source = verdict
             .source_ip
+            .filter(|ip| !ip.is_empty())
             .map(|ip| format!("[{ip}]"))
             .unwrap_or_else(|| "unknown".into());
         let timestamp = httpdate::fmt_http_date(SystemTime::now());
@@ -408,6 +409,17 @@ mod tests {
             spam_score: Some(13.),
             reason: "spam_score",
         };
+        for source_ip in [None, Some("")] {
+            let headers = s.annotate(
+                b"body",
+                false,
+                Verdict {
+                    source_ip,
+                    ..verdict()
+                },
+            );
+            assert!(headers.starts_with(b"Received: from unknown\r\n"));
+        }
         assert!(
             s.annotate(b"Subject: one\n\n\xff\x80\n", true, verdict())
                 .ends_with(b"Subject: [SPAM] one\r\n\r\n\xff\x80\n")

@@ -8,6 +8,7 @@ use regex::Regex;
 use reqwest::{Client, redirect::Policy};
 use serde_json::{Map, Value, json};
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::LazyLock,
     time::Duration,
@@ -125,12 +126,26 @@ impl Cloudflare {
         let msg = MessageParser::default().parse(raw);
         let msg = msg.as_ref();
         let sender = msg
-            .and_then(|m| m.from()?.first()?.address())
+            .and_then(Message::from)
+            .and_then(|from| match from {
+                Address::List(list) => list.first(),
+                // The first top-level entry may be a named group. Its members
+                // are not the sender selected by the original message builder.
+                Address::Group(groups) => groups
+                    .first()
+                    .filter(|group| group.name.is_none())?
+                    .addresses
+                    .first(),
+            })
+            .and_then(|addr| addr.address())
             .filter(|v| !v.is_empty())
-            .unwrap_or(if from.is_empty() {
-                &self.fallback
-            } else {
-                from
+            .map(header_mailbox)
+            .unwrap_or_else(|| {
+                Cow::Borrowed(if from.is_empty() {
+                    &self.fallback
+                } else {
+                    from
+                })
             });
         let mut data = json!({ "from": sender, "subject": msg.and_then(Message::subject).filter(|v| !v.is_empty()).unwrap_or("(no subject)") });
         let mut remaining: IndexMap<String, &str> = to
@@ -151,7 +166,9 @@ impl Cloudflare {
             let visible: Vec<_> = addresses
                 .into_iter()
                 .flat_map(Address::iter)
-                .filter_map(|a| remaining.shift_remove(&a.address()?.to_lowercase()))
+                .filter_map(|a| {
+                    remaining.shift_remove(&header_mailbox(a.address()?).to_lowercase())
+                })
                 .collect();
             if !visible.is_empty() {
                 data[key] = json!(visible);
@@ -164,7 +181,7 @@ impl Cloudflare {
             .and_then(|m| m.reply_to()?.first()?.address())
             .filter(|s| !s.is_empty())
         {
-            data["replyTo"] = json!(reply);
+            data["replyTo"] = json!(header_mailbox(reply));
         }
         let mut headers = Map::new();
         if self.inject {
@@ -206,6 +223,19 @@ impl Cloudflare {
         }
         data
     }
+}
+
+// mailparser exposes A-label domains in Unicode, as does the SMTP relay envelope.
+fn header_mailbox(address: &str) -> Cow<'_, str> {
+    if let Some((local, domain)) = address.rsplit_once('@')
+        && domain.starts_with("xn--")
+    {
+        let (unicode, result) = idna::domain_to_unicode(domain);
+        if result.is_ok() {
+            return Cow::Owned(format!("{local}@{unicode}"));
+        }
+    }
+    Cow::Borrowed(address)
 }
 
 fn worker_error(status: Option<u16>, reason: &str) -> TransportError {
@@ -354,6 +384,45 @@ fn inline_images(html: &str, attachments: &[Value]) -> String {
     output
 }
 
+fn unfold_flowed(text: &str, delsp: bool) -> String {
+    let mut result = String::with_capacity(text.len());
+    let mut paragraph = String::new();
+    let mut depth = 0;
+    let mut prefix_len = 0;
+    for (index, line) in text.split('\n').enumerate() {
+        let next_depth = line.bytes().take_while(|b| *b == b'>').count();
+        let next_prefix = next_depth
+            + usize::from(next_depth > 0 && line.as_bytes().get(next_depth) == Some(&b' '));
+        let content = &paragraph[prefix_len..];
+        if depth == next_depth && content.ends_with(' ') && content != "-- " {
+            if delsp {
+                paragraph.pop();
+            }
+            let next = &line[next_prefix..];
+            paragraph.push_str(if depth == 0 && !delsp {
+                next.strip_prefix(' ').unwrap_or(next)
+            } else {
+                next
+            });
+        } else {
+            if index != 0 {
+                result.push_str(paragraph.strip_prefix(' ').unwrap_or(&paragraph));
+                result.push('\n');
+            }
+            depth = next_depth;
+            prefix_len = next_prefix;
+            paragraph.clear();
+            paragraph.push_str(line);
+        }
+    }
+    if paragraph.is_empty() {
+        result.pop();
+    } else {
+        result.push_str(paragraph.strip_prefix(' ').unwrap_or(&paragraph));
+    }
+    result
+}
+
 fn body_parts(msg: &Message<'_>) -> (String, String) {
     // Traverse in MIME tree order. mail-parser's body_text()/body_html() convert missing
     // alternatives automatically, which would introduce a text part on related-only HTML.
@@ -375,7 +444,17 @@ fn body_parts(msg: &Message<'_>) -> (String, String) {
             let html = part
                 .content_type()
                 .is_some_and(|t| t.ctype() == "text" && t.subtype() == Some("html"));
-            let content = String::from_utf8_lossy(part.contents()).replace("\r\n", "\n");
+            let mut content = String::from_utf8_lossy(part.contents()).replace("\r\n", "\n");
+            if let Some(mime) = part.content_type()
+                && mime
+                    .attribute("format")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("flowed"))
+            {
+                let delsp = mime
+                    .attribute("delsp")
+                    .is_some_and(|v| v.trim().eq_ignore_ascii_case("yes"));
+                content = unfold_flowed(&content, delsp);
+            }
             body.push((id == 0, html, alternative, content));
         }
     }
