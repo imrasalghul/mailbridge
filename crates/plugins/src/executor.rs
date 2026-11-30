@@ -1,6 +1,6 @@
 //! Invocation admission, cancellation and per-plugin execution counters.
 
-use crate::{Entry, PluginError, runner, settings::Settings};
+use crate::{Entry, PluginError, protocol::Reply, runner, settings::Settings};
 use chrono::{SecondsFormat, Utc};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -81,8 +81,8 @@ impl Executor {
         e: Arc<Entry>,
         op: &'static str,
         request_id: String,
-        payload: Value,
-    ) -> Result<Value, PluginError> {
+        payload: impl Serialize + Send + 'static,
+    ) -> Result<Reply, PluginError> {
         // Each task owns its admission slot through process/container cleanup.
         // A cancelled HTTP future drops its join handle, leaving the job tracked.
         let permit = {
@@ -124,9 +124,9 @@ impl Executor {
         e: &Entry,
         op: &str,
         request_id: String,
-        payload: Value,
+        payload: impl Serialize + Send + 'static,
         permit: Option<OwnedSemaphorePermit>,
-    ) -> Result<Value, PluginError> {
+    ) -> Result<Reply, PluginError> {
         let permit = if let Some(p) = permit {
             p
         } else {
@@ -169,7 +169,7 @@ impl Executor {
         let counts = state.plugins.entry(e.id.clone()).or_default();
         counts.active -= 1;
         match &response {
-            Ok(v) if v["ok"].as_bool() != Some(false) => {
+            Ok(v) if v.value["ok"].as_bool() != Some(false) => {
                 counts.succeeded += 1;
                 counts.last_success_at = Some(now());
             }

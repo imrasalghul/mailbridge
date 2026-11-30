@@ -2,14 +2,14 @@
 mod audit;
 mod cli;
 mod crypto;
-mod js_wire;
+mod inbound_queue;
 mod migration;
 mod queue;
 mod receipts;
 
 pub use cli::run_queue_cli;
-pub use crypto::js_stringify;
-pub use js_wire::parse_js_json;
+pub use inbound_queue::{InboundReceipt, QUEUED_RESPONSE, QueueBody};
+pub use mailbridge_js_json::js_stringify;
 pub use queue::{QueueRow, QueuedMessage};
 pub use receipts::Claim;
 
@@ -34,6 +34,11 @@ pub enum Error {
     Invalid(String),
 }
 pub type Result<T> = std::result::Result<T, Error>;
+
+/// Parse a Node JSON payload and recover its exact receipt representation when needed.
+pub fn parse_js_json(input: &str) -> Result<(serde_json::Value, Option<String>)> {
+    Ok(mailbridge_js_json::parse_js_json(input)?)
+}
 
 pub struct Store {
     secrets_path: PathBuf,
@@ -71,6 +76,7 @@ impl Store {
         queue::init(&mut connect(&store.secrets_path)?)?;
         store.init_audit()?;
         store.migrate(legacy_path)?;
+        store.recover_relay_files()?;
         Ok(store)
     }
 

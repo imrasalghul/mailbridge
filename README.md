@@ -206,6 +206,10 @@ The Worker uses each R2 object's stable delivery ID for every attempt. With `MAI
 
 For inbound mail, temporary SMTP failures enter the encrypted local queue. Permanent SMTP rejections return HTTP 422. The Worker treats HTTP 400, 406, 413 and 422 as rejections and retries authentication, timeout, throttling and server failures. Because Cloudflare has already accepted the message, monitor failed deliveries on the bridge.
 
+When delivery receipts are enabled, the Rust backend records a tracked inbound handoff in the same transaction that queues the message. If a restart interrupts the HTTP receipt write, a replay can recover the original HTTP 202 even after the queue entry has been processed. Before rolling back to Node after such a failure, let Rust process the pending replay. Node 1.4.5 recognizes the completed receipt and cannot recover the intermediate queue record itself.
+
+When an outbound provider fails temporarily, the Rust relay queues every recipient from that SMTP submission in one transaction. If the queue write fails, the client gets SMTP 450 and can retry the whole submission. Rust daemons sharing the local queue take turns draining it. On a graceful shutdown, the active daemon finishes its current delivery and saves the outcome before handing over. Stop the 1.4.5 Node service before starting Rust on the same queue, because Node does not acquire the drain lock. A provider that accepts mail before its connection breaks can still receive a repeated submission.
+
 With `MAILBRIDGE_KEEP_FAILED=true`, the modern default, two places can hold mail for recovery.
 
 - **R2** holds rejected inbound mail under `failed/`, still encrypted. Inspect the `failedStatus` and `failedAt` metadata, then replay the message after correcting the cause. A second rejection leaves the object under `failed/`. With this setting disabled, the Worker deletes rejected mail.

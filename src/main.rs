@@ -47,6 +47,7 @@ fn run() -> Result<()> {
     }
     match command.as_str() {
         "start" => {
+            mailbridge_transport::load_extra_ca_certs();
             if let Some(contents) =
                 mailbridge_env::read_optional(std::path::Path::new(".env"), true)?
             {

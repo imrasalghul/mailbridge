@@ -1,5 +1,5 @@
 use anyhow::Result;
-use mailbridge_store::{Claim, Store};
+use mailbridge_store::{Claim, InboundReceipt, Store};
 use std::{collections::HashMap, future::Future, sync::Arc, time::Duration};
 use tokio::sync::{Mutex, watch};
 
@@ -34,7 +34,7 @@ pub struct Receipts {
     pending: Mutex<HashMap<String, Pending>>,
 }
 impl Receipts {
-    pub async fn once<F>(
+    pub async fn once<F, Fut>(
         self: &Arc<Self>,
         store: Arc<Store>,
         id: String,
@@ -42,7 +42,8 @@ impl Receipts {
         deliver: F,
     ) -> ReceiptResult
     where
-        F: Future<Output = ReceiptResult> + Send + 'static,
+        F: FnOnce(InboundReceipt) -> Fut + Send + 'static,
+        Fut: Future<Output = ReceiptResult> + Send + 'static,
     {
         let mut rx = {
             let mut pending = self.pending.lock().await;
@@ -76,14 +77,15 @@ impl Receipts {
         }
     }
 }
-async fn process(
+async fn process<Fut: Future<Output = ReceiptResult>>(
     store: &Arc<Store>,
     id: &str,
     fingerprint: String,
-    deliver: impl Future<Output = ReceiptResult>,
+    deliver: impl FnOnce(InboundReceipt) -> Fut,
 ) -> Result<ReceiptResult> {
     let key = id.to_owned();
-    let owner = match database(store, move |s| Ok(s.claim(&key, &fingerprint)?)).await? {
+    let claimed_fingerprint = fingerprint.clone();
+    let owner = match database(store, move |s| Ok(s.claim(&key, &claimed_fingerprint)?)).await? {
         Claim::Response(code, body) => return Ok(ReceiptResult::Response(Reply(code, body))),
         Claim::Acquired(owner) => owner,
     };
@@ -91,6 +93,11 @@ async fn process(
         tokio::time::Instant::now() + Duration::from_secs(100),
         Duration::from_secs(100),
     );
+    let deliver = deliver(InboundReceipt {
+        id: id.to_owned(),
+        fingerprint,
+        owner: owner.clone(),
+    });
     tokio::pin!(deliver);
     let reply = loop {
         tokio::select! {

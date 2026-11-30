@@ -39,6 +39,13 @@ createInterface({input:process.stdin}).once('line', async line => {
     token:JSON.parse(process.env.MAILBRIDGE_PLUGIN_SECRETS_JSON).TOKEN,unexpected:process.env.WEBHOOK_SECRET || null,
     inner:p.requestId,outer:requestId,version});
   if (operation === 'transform') {
+    if (p.to === 'clip-preview') {
+      return reply({action:'continue',reason:'😀'.slice(0,1)});
+    }
+    if (p.to === 'chain-code-unit') {
+      if (id === 'middle') return reply({action:'continue',rawEmail:'😀'.slice(0,1),['😀'.slice(1)]:1});
+      return reply({action:'continue',to:p.rawEmail.charCodeAt(0).toString(16)});
+    }
     if (p.from === 'reject') return reply({action:'reject',reason:'policy'});
     if (id === 'middle') return reply({action:'continue',from:p.from+'-first',rawEmail:p.rawEmail});
     if (p.to === 'change') return reply({action:'continue',to:p.from,rawEmail:p.rawEmail+'-changed'});

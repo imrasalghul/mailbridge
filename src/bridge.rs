@@ -15,7 +15,7 @@ use axum::{
     response::Response,
 };
 use mailbridge_plugins::{Plugins, Readiness};
-use mailbridge_store::Store;
+use mailbridge_store::{InboundReceipt, Store};
 use mailbridge_transport::{Cloudflare, LocalMail, Relay};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -65,7 +65,7 @@ impl Bridge {
         *self.health.write().await = Some((Instant::now(), status));
         result
     }
-    async fn process(self: Arc<Self>, payload: Payload) -> Reply {
+    async fn process(self: Arc<Self>, payload: Payload, receipt: Option<InboundReceipt>) -> Reply {
         let mail = match payload {
             Payload::Mail(mail) => mail,
             Payload::Encrypted(env) => {
@@ -86,7 +86,7 @@ impl Bridge {
                 mail.raw.len()
             ))
         }
-        self.inbound(mail, id).await.unwrap_or_else(|e| {
+        self.inbound(mail, id, receipt).await.unwrap_or_else(|e| {
             self.config
                 .log(&format!("[Webhook] Processing failed: {e}"));
             Reply::unavailable()
@@ -102,16 +102,22 @@ impl Bridge {
             matches!(&payload, Payload::Encrypted(_)).then(|| format!("encrypted:{fingerprint}"));
         let state = self.clone();
         let inner_fingerprint = fingerprint.clone();
-        let deliver = async move {
-            let delivery = state.clone().process(payload);
-            let processing = async move { ReceiptResult::Response(delivery.await) };
+        let deliver = move |object_receipt: Option<InboundReceipt>| async move {
             if let Some(id) = cipher_id {
                 state
                     .receipts
-                    .once(state.store.clone(), id, inner_fingerprint, processing)
+                    .clone()
+                    .once(
+                        state.store.clone(),
+                        id,
+                        inner_fingerprint,
+                        move |lease| async move {
+                            ReceiptResult::Response(state.process(payload, Some(lease)).await)
+                        },
+                    )
                     .await
             } else {
-                processing.await
+                ReceiptResult::Response(state.process(payload, object_receipt).await)
             }
         };
         if let Some(id) = object_id {
@@ -120,11 +126,11 @@ impl Bridge {
                     self.store.clone(),
                     format!("object:{id}"),
                     fingerprint,
-                    deliver,
+                    move |lease| deliver(Some(lease)),
                 )
                 .await
         } else {
-            deliver.await
+            deliver(None).await
         }
     }
 }
@@ -287,7 +293,7 @@ async fn webhook(
             ReceiptResult::Unavailable => return text(Reply::unavailable()),
         }
     } else {
-        tokio::spawn(state.process(payload))
+        tokio::spawn(state.process(payload, None))
             .await
             .unwrap_or_else(|_| Reply::unavailable())
     };
@@ -314,9 +320,7 @@ fn shutdown_signal() -> std::io::Result<impl Future<Output = ()>> {
     })
 }
 
-pub async fn serve() -> Result<()> {
-    let stopping = shutdown_signal()?;
-    let config = Config::load()?;
+fn open_bridge(config: Config, legacy_queue: &std::path::Path) -> Result<Arc<Bridge>> {
     let master = std::env::var("QUEUE_MASTER_KEY")
         .context("QUEUE_MASTER_KEY is required to protect queued mail at rest")?;
     let retention = integer("AUDIT_LOG_RETENTION_DAYS", 1_i64)
@@ -325,14 +329,14 @@ pub async fn serve() -> Result<()> {
     let store = Store::open(
         &config.data_dir,
         &config.secrets_db,
-        &config::app_dir().join("mail_queue.sqlite"),
+        legacy_queue,
         &master,
         retention,
     )?;
     if config.receipts {
         store.init_receipts()?;
     }
-    let state = Arc::new(Bridge {
+    Ok(Arc::new(Bridge {
         decryptor: Decryptor::new(config.private_key.clone()),
         local: LocalMail::from_env()?,
         cloudflare: Cloudflare::from_env(config.allow_redirects)?,
@@ -343,7 +347,20 @@ pub async fn serve() -> Result<()> {
         health: RwLock::new(None),
         refresh: Mutex::new(()),
         screen: Screening::new()?,
-    });
+    }))
+}
+
+pub async fn serve() -> Result<()> {
+    serve_with_queue_timer(
+        Duration::from_secs(300),
+        &config::app_dir().join("mail_queue.sqlite"),
+    )
+    .await
+}
+
+async fn serve_with_queue_timer(period: Duration, legacy_queue: &std::path::Path) -> Result<()> {
+    let stopping = shutdown_signal()?;
+    let state = open_bridge(Config::load()?, legacy_queue)?;
     let listener = TcpListener::bind(("0.0.0.0", integer("PORT", 3090_u16)?)).await?;
     let relay = if state.config.relay_enabled {
         let relay = Relay::from_env()?;
@@ -361,14 +378,18 @@ pub async fn serve() -> Result<()> {
         .layer(RequestDecompressionLayer::new())
         .layer(middleware::from_fn(http::prepare))
         .with_state(state.clone());
+    let (stop_queue, mut stopping_queue) = tokio::sync::watch::channel(false);
     let tick = state.clone();
     let queue = tokio::spawn(async move {
-        let period = Duration::from_secs(300);
         let mut timer = tokio::time::interval_at(Instant::now() + period, period);
         timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            timer.tick().await;
-            if tick.drain_queue().await.is_err() {
+            tokio::select! {
+                biased;
+                _ = stopping_queue.changed() => break,
+                _ = timer.tick() => {}
+            }
+            if tick.drain_queue(&stopping_queue).await.is_err() {
                 eprintln!("[Queue] Processing failed")
             }
         }
@@ -410,11 +431,15 @@ pub async fn serve() -> Result<()> {
         result=serve_relay=>result,
         ()=stopping=>Ok(())
     };
-    queue.abort();
+    stop_queue.send_replace(true);
+    state.config.verbose_log("[Queue] Stopping queue worker");
     if let Some(task) = health_task {
         task.abort()
     }
+    // An active retry must record its upstream response before its plugin is stopped.
+    let drained = queue.await;
     state.plugins.shutdown().await;
+    drained?;
     Ok(result?)
 }
 
@@ -442,3 +467,6 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod queue_tests;

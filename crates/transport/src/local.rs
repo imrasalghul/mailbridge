@@ -17,7 +17,7 @@ pub struct LocalMail(Arc<Pool>);
 
 struct Pool {
     host: String,
-    port: u16,
+    port: Option<u16>,
     servername: ServerName<'static>,
     secure: bool,
     require_tls: bool,
@@ -42,6 +42,23 @@ fn socket_error(e: std::io::Error) -> TransportError {
         _ => "ECONNECTION",
     };
     TransportError::smtp(code, None, e)
+}
+
+// The v1 configuration uses parseInt(value, 10), then Nodemailer selects
+// its secure/plain default for zero or NaN. Range errors happen on delivery.
+fn local_port(input: &str, secure: bool) -> Option<u16> {
+    let text =
+        input.trim_start_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}');
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let length = unsigned.bytes().take_while(u8::is_ascii_digit).count();
+    let digits = unsigned[..length].trim_start_matches('0');
+    if digits.is_empty() {
+        Some(if secure { 465 } else { 587 })
+    } else if text.starts_with('-') {
+        None
+    } else {
+        digits.parse().ok()
+    }
 }
 
 // An international domain alone does not require SMTPUTF8. Nodemailer sends its
@@ -172,18 +189,17 @@ fn envelope_mailboxes(input: &str) -> Result<IndexSet<String>, TransportError> {
 }
 
 impl LocalMail {
-    /// Load the local SMTP and TLS settings. Invalid ports or CA files fail startup.
+    /// Load the local SMTP and TLS settings.
     pub fn from_env() -> Result<Self, TransportError> {
         let host = setting("LOCAL_MAIL_HOST", "127.0.0.1");
-        let port = setting("LOCAL_MAIL_PORT", "25")
-            .parse()
-            .map_err(TransportError::temporary)?;
+        let secure = flag("LOCAL_MAIL_SECURE", false);
+        let port = local_port(&setting("LOCAL_MAIL_PORT", "25"), secure);
         let name = setting("LOCAL_MAIL_TLS_SERVERNAME", &host);
         Self::new(
             host,
             port,
             name,
-            flag("LOCAL_MAIL_SECURE", false),
+            secure,
             flag("LOCAL_MAIL_REQUIRE_TLS", true),
             flag("LOCAL_MAIL_TLS_REJECT_UNAUTHORIZED", true),
             optional("LOCAL_MAIL_TLS_CA_FILE").as_deref(),
@@ -192,7 +208,7 @@ impl LocalMail {
 
     fn new(
         host: String,
-        port: u16,
+        port: impl Into<Option<u16>>,
         name: String,
         secure: bool,
         require_tls: bool,
@@ -202,7 +218,7 @@ impl LocalMail {
         let servername = ServerName::try_from(name).map_err(TransportError::temporary)?;
         Ok(Self(Arc::new(Pool {
             host,
-            port,
+            port: port.into(),
             servername,
             secure,
             require_tls,
@@ -294,9 +310,12 @@ impl LocalMail {
 
     async fn connect(&self) -> Result<Session, TransportError> {
         let cfg = &self.0;
+        let port = cfg
+            .port
+            .ok_or_else(|| TransportError::smtp("ESOCKET", None, "Invalid local SMTP port"))?;
         let socket = timeout(
             CONNECT_TIMEOUT,
-            TcpStream::connect((cfg.host.as_str(), cfg.port)),
+            TcpStream::connect((cfg.host.as_str(), port)),
         )
         .await
         .map_err(|_| TransportError::smtp("ETIMEDOUT", None, "SMTP connection timeout"))?
@@ -443,6 +462,15 @@ mod tests {
         io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
+
+    #[test]
+    fn local_port_accepts_decimal_prefixes_and_uses_nodemailer_defaults() {
+        assert_eq!(local_port("\u{feff} +025/tcp", false), Some(25));
+        assert_eq!(local_port("-0", false), Some(587));
+        assert_eq!(local_port("default", true), Some(465));
+        assert_eq!(local_port("-1", false), None);
+        assert_eq!(local_port("65536", false), None);
+    }
 
     #[test]
     fn canonicalizes_newlines_and_dot_stuffs_while_preserving_binary_octets() {

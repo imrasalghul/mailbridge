@@ -1,7 +1,8 @@
 //! Compatibility with JavaScript JSON values which have no exact serde_json::Value representation.
-use crate::{Error, Result, js_stringify};
 use indexmap::IndexMap;
+use serde::de::Error as _;
 use serde_bytes::ByteBuf;
+use serde_json::{Error, Result};
 use serde_json::{Value, value::RawValue};
 use std::fmt::Write;
 
@@ -9,23 +10,37 @@ use std::fmt::Write;
 /// non-finite Number, return the original JSON.stringify form as well. The
 /// UTF-8 application view replaces lone surrogates just as Node Buffer.from does.
 pub fn parse_js_json(input: &str) -> Result<(Value, Option<String>)> {
+    parse(input, true)
+}
+
+/// Decode an API v1 response. JSON.stringify represents overflowing numbers
+/// as null; this also lets strict validation reject them in numeric fields.
+pub fn parse_plugin_json(input: &str) -> Result<(Value, Option<String>)> {
+    parse(input, false)
+}
+
+fn parse(input: &str, preserve_numeric_truthiness: bool) -> Result<(Value, Option<String>)> {
     match serde_json::from_str(input) {
         Ok(value) => Ok((value, None)),
         Err(error) => {
             if !input.contains("\\u") && !error.to_string().starts_with("number out of range") {
-                return Err(error.into());
+                return Err(error);
             }
             // RawValue validates the JSON grammar while preserving lexical numbers and strings.
             let raw = serde_json::from_str::<&RawValue>(input)?;
-            let (value, wire) = parse_exceptional(raw, 0)?;
+            let (value, wire) = parse_exceptional(raw, 0, preserve_numeric_truthiness)?;
             Ok((value, Some(wire)))
         }
     }
 }
 
-fn parse_exceptional(raw: &RawValue, depth: usize) -> Result<(Value, String)> {
+fn parse_exceptional(
+    raw: &RawValue,
+    depth: usize,
+    preserve_numeric_truthiness: bool,
+) -> Result<(Value, String)> {
     if depth >= 128 {
-        return Err(Error::Invalid("JSON nesting limit exceeded".into()));
+        return Err(Error::custom("JSON nesting limit exceeded"));
     }
     let token = raw.get();
     if let Ok(value) = serde_json::from_str::<Value>(token) {
@@ -52,7 +67,8 @@ fn parse_exceptional(raw: &RawValue, depth: usize) -> Result<(Value, String)> {
             let mut wire = String::from("{");
             for (i, (bytes, raw)) in entries.into_iter().enumerate() {
                 let (key, literal) = quoted(&bytes)?;
-                let (value, serialized) = parse_exceptional(raw, depth + 1)?;
+                let (value, serialized) =
+                    parse_exceptional(raw, depth + 1, preserve_numeric_truthiness)?;
                 map.insert(key, value);
                 if i > 0 {
                     wire.push(',');
@@ -69,7 +85,8 @@ fn parse_exceptional(raw: &RawValue, depth: usize) -> Result<(Value, String)> {
             let mut items = Vec::with_capacity(entries.len());
             let mut wire = String::from("[");
             for raw in entries {
-                let (value, serialized) = parse_exceptional(raw, depth + 1)?;
+                let (value, serialized) =
+                    parse_exceptional(raw, depth + 1, preserve_numeric_truthiness)?;
                 if !items.is_empty() {
                     wire.push(',');
                 }
@@ -82,13 +99,16 @@ fn parse_exceptional(raw: &RawValue, depth: usize) -> Result<(Value, String)> {
         _ => {
             let number = token
                 .parse::<f64>()
-                .map_err(|_| Error::Invalid("invalid JSON number".into()))?;
+                .map_err(|_| Error::custom("invalid JSON number"))?;
             if !number.is_infinite() {
-                return Err(Error::Invalid("invalid JSON value".into()));
+                return Err(Error::custom("invalid JSON value"));
             }
-            // The application only checks presence/truthiness of numeric fields.
-            // JSON.stringify writes null for either sign of Infinity.
-            Ok((Value::from(f64::MAX.copysign(number)), String::from("null")))
+            let app_value = if preserve_numeric_truthiness {
+                Value::from(f64::MAX.copysign(number))
+            } else {
+                Value::Null
+            };
+            Ok((app_value, String::from("null")))
         }
     }
 }
@@ -113,7 +133,7 @@ fn quoted(mut bytes: &[u8]) -> Result<(String, String)> {
         // serde_json's byte-string deserializer uses WTF-8 for unpaired UTF-16
         // surrogates. Normal scalar values have already been consumed above.
         let [0xed, high @ 0xa0..=0xbf, low @ 0x80..=0xbf, rest @ ..] = remaining else {
-            return Err(Error::Invalid("invalid JSON string".into()));
+            return Err(Error::custom("invalid JSON string"));
         };
         let surrogate = 0xd000 | (u16::from(*high & 0x3f) << 6) | u16::from(*low & 0x3f);
         write!(wire, "\\u{surrogate:04x}").expect("writing to a String");
@@ -122,6 +142,51 @@ fn quoted(mut bytes: &[u8]) -> Result<(String, String)> {
     }
     wire.push('"');
     Ok((lossy, wire))
+}
+
+/// Produce the same compact serialization as JSON.stringify on parsed JSON.
+/// Numeric keys precede the remaining insertion-ordered object properties.
+pub fn js_stringify(value: &Value) -> String {
+    fn write_value(out: &mut String, value: &Value) {
+        match value {
+            Value::Number(n) => {
+                out.push_str(ryu_js::Buffer::new().format(n.as_f64().expect("finite JSON number")))
+            }
+            Value::Object(map) => {
+                out.push('{');
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by_key(|(key, _)| {
+                    key.parse::<u32>()
+                        .ok()
+                        .filter(|n| n.to_string().as_str() == key.as_str())
+                        .unwrap_or(u32::MAX)
+                });
+                for (i, (key, val)) in entries.into_iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str(&serde_json::to_string(key).expect("serializing a string"));
+                    out.push(':');
+                    write_value(out, val);
+                }
+                out.push('}');
+            }
+            Value::Array(items) => {
+                out.push('[');
+                for (i, val) in items.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write_value(out, val);
+                }
+                out.push(']');
+            }
+            _ => out.push_str(&value.to_string()),
+        }
+    }
+    let mut out = String::new();
+    write_value(&mut out, value);
+    out
 }
 
 #[cfg(test)]

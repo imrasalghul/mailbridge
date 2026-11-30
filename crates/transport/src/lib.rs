@@ -10,6 +10,7 @@ mod wire;
 pub use cloudflare::{Cloudflare, ProviderResult};
 pub use local::LocalMail;
 pub use relay::{Relay, RelayMessage, RelayReply};
+pub use tls::{http_client_builder, load_extra_ca_certs};
 
 /// Transport failure and its provider or SMTP response, where one was received.
 #[derive(Debug, thiserror::Error)]

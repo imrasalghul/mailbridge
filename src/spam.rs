@@ -61,7 +61,7 @@ impl Screening {
                 integer("SPAMD_PORT", 783)?,
             ),
             "postmark" => Backend::Postmark(
-                reqwest::Client::builder().build()?,
+                mailbridge_transport::http_client_builder()?.build()?,
                 string(
                     "POSTMARK_SPAMCHECK_URL",
                     "https://spamcheck.postmarkapp.com/filter",
@@ -80,48 +80,34 @@ impl Screening {
         })
     }
     pub async fn check(&self, raw: &[u8]) -> Result<f64> {
+        let (client, url) = match &self.backend {
+            Backend::Local(host, port) => return check_spamd(host, *port, raw, self.timeout).await,
+            Backend::Postmark(client, url) => (client, url),
+        };
         let run = async {
-            match &self.backend {
-                Backend::Local(host, port) => {
-                    let mut connection = TcpStream::connect((host.as_str(), *port)).await?;
-                    connection
-                        .write_all(
-                            format!("CHECK SPAMC/1.5\r\nContent-length: {}\r\n\r\n", raw.len())
-                                .as_bytes(),
-                        )
-                        .await?;
-                    connection.write_all(raw).await?;
-                    connection.shutdown().await?;
-                    let mut response = Vec::new();
-                    connection.take(1 << 20).read_to_end(&mut response).await?;
-                    parse_spamd(&String::from_utf8_lossy(&response))
-                }
-                Backend::Postmark(client, url) => {
-                    let response = client
-                        .post(url)
-                        .header("Accept", "application/json")
-                        .json(&json!({"email":String::from_utf8_lossy(raw),"options":"short"}))
-                        .send()
-                        .await?;
-                    if !response.status().is_success() {
-                        bail!("Postmark SpamCheck returned {}", response.status())
-                    }
-                    let payload: Value = response.json().await?;
-                    if payload["success"] == false {
-                        bail!("Postmark SpamCheck failed")
-                    }
-                    let score = payload["score"].as_f64().or_else(|| {
-                        PREFIX_FLOAT
-                            .find(payload["score"].as_str()?.trim_start())?
-                            .as_str()
-                            .parse()
-                            .ok()
-                    });
-                    score
-                        .filter(|x| x.is_finite())
-                        .context("Invalid Postmark score")
-                }
+            let response = client
+                .post(url)
+                .header("Accept", "application/json")
+                .json(&json!({"email":String::from_utf8_lossy(raw),"options":"short"}))
+                .send()
+                .await?;
+            if !response.status().is_success() {
+                bail!("Postmark SpamCheck returned {}", response.status())
             }
+            let payload: Value = response.json().await?;
+            if payload["success"] == false {
+                bail!("Postmark SpamCheck failed")
+            }
+            let score = payload["score"].as_f64().or_else(|| {
+                PREFIX_FLOAT
+                    .find(payload["score"].as_str()?.trim_start())?
+                    .as_str()
+                    .parse()
+                    .ok()
+            });
+            score
+                .filter(|x| x.is_finite())
+                .context("Invalid Postmark score")
         };
         if self.timeout.is_zero() {
             run.await
@@ -296,6 +282,46 @@ pub struct Verdict<'a> {
     pub spam_score: Option<f64>,
     pub reason: &'a str,
 }
+// Each successful connect, write or read starts a fresh idle interval.
+async fn socket_io<T>(
+    idle: Duration,
+    operation: impl Future<Output = std::io::Result<T>>,
+) -> Result<T> {
+    if idle.is_zero() {
+        Ok(operation.await?)
+    } else {
+        Ok(timeout(idle, operation)
+            .await
+            .context("SpamAssassin timed out")??)
+    }
+}
+
+async fn check_spamd(host: &str, port: u16, raw: &[u8], idle: Duration) -> Result<f64> {
+    let mut socket = socket_io(idle, TcpStream::connect((host, port))).await?;
+    let header = format!("CHECK SPAMC/1.5\r\nContent-length: {}\r\n\r\n", raw.len());
+    for mut chunk in [header.as_bytes(), raw] {
+        while !chunk.is_empty() {
+            let n = socket_io(idle, socket.write(chunk)).await?;
+            if n == 0 {
+                bail!("SpamAssassin closed the connection while writing")
+            }
+            chunk = &chunk[n..];
+        }
+    }
+    socket_io(idle, socket.shutdown()).await?;
+    let mut input = socket.take(1 << 20);
+    let mut response = Vec::new();
+    let mut buf = [0; 8192];
+    loop {
+        let n = socket_io(idle, input.read(&mut buf)).await?;
+        if n == 0 {
+            break;
+        }
+        response.extend_from_slice(&buf[..n]);
+    }
+    parse_spamd(&String::from_utf8_lossy(&response))
+}
+
 fn parse_spamd(response: &str) -> Result<f64> {
     let response = response.trim_start_matches(['\r', '\n']);
     if !STATUS

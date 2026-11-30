@@ -4,10 +4,12 @@
 mod admin;
 pub use admin::run_admin;
 mod executor;
+mod protocol;
 mod runner;
 mod settings;
 
 use executor::Executor;
+use protocol::{JsText, Reply};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use settings::Settings;
@@ -344,16 +346,17 @@ impl Snapshot {
         entry: &Arc<Entry>,
         op: &'static str,
         request_id: String,
-        payload: Value,
-    ) -> Result<Value, PluginError> {
+        payload: impl Serialize + Send + 'static,
+    ) -> Result<Reply, PluginError> {
         if entry.settings.is_none() || entry.settings_error.is_some() {
             return Err(entry.error("PLUGIN_CONFIG", "has invalid or missing settings"));
         }
-        let resp = self
+        let mut reply = self
             .host
             .executor
             .invoke(entry.clone(), op, request_id, payload)
             .await?;
+        let resp = &mut reply.value;
         if !truthy(&resp["ok"]) {
             let mut error = entry.error("PLUGIN_REPORTED_FAILURE", "reported failure");
             if !self.host.settings.strict
@@ -366,7 +369,8 @@ impl Snapshot {
             error.status_code = runner::numeric_status(&resp["statusCode"]);
             return Err(error);
         }
-        Ok(resp.get("result").cloned().unwrap_or(Value::Null))
+        reply.value = resp["result"].take();
+        Ok(reply)
     }
 
     async fn inbound(
@@ -374,8 +378,8 @@ impl Snapshot {
         e: &Arc<Entry>,
         op: &'static str,
         id: &str,
-        payload: Value,
-    ) -> Result<Option<Value>, PluginError> {
+        payload: impl Serialize + Send + 'static,
+    ) -> Result<Option<Reply>, PluginError> {
         match self.invoke(e, op, format!("{id}:{}", e.id), payload).await {
             Ok(result) => Ok(Some(result)),
             Err(err) if e.failure_policy.as_deref() == Some("fail-open") => {
@@ -404,7 +408,7 @@ impl Snapshot {
                 .inbound(entry, "scan", request_id, payload.clone())
                 .await?
             {
-                results.push(with_identity(result, entry));
+                results.push(with_identity(result.value, entry));
             }
         }
         Ok(results)
@@ -420,25 +424,36 @@ impl Snapshot {
         source_ip: Option<&str>,
     ) -> Result<Transform, PluginError> {
         let selected = self.discover("middleware", None)?;
-        let mut from = from.to_owned();
-        let mut to = to.to_owned();
         if selected.is_empty() {
             return Ok(Transform::Continue {
-                from,
-                to,
+                from: from.into(),
+                to: to.into(),
                 raw: raw.to_owned(),
             });
         }
+        #[derive(Clone, Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Payload {
+            from: JsText,
+            to: JsText,
+            raw_email: JsText,
+            source_ip: Option<String>,
+        }
         let original = String::from_utf8_lossy(raw);
-        let mut replacement = None::<String>;
+        let mut payload = Arc::new(Payload {
+            from: JsText::new(from),
+            to: JsText::new(to),
+            raw_email: JsText::new(&original),
+            source_ip: source_ip.map(str::to_owned),
+        });
         for entry in selected {
-            let payload = json!({"from":from,"to":to,"rawEmail":replacement.as_deref().unwrap_or(&original),"sourceIp":source_ip});
-            let Some(result) = self
-                .inbound(entry, "transform", request_id, payload)
+            let Some(reply) = self
+                .inbound(entry, "transform", request_id, payload.clone())
                 .await?
             else {
                 continue;
             };
+            let result = reply.value;
             if result["action"] == "reject" {
                 return Ok(Transform::Reject {
                     reason: result["reason"]
@@ -450,22 +465,23 @@ impl Snapshot {
                     plugin_version: entry.version.clone().unwrap_or_default(),
                 });
             }
-            if let Some(s) = result["from"].as_str() {
-                from = s.to_owned();
-            }
-            if let Some(s) = result["to"].as_str() {
-                to = s.to_owned();
-            }
-            if let Some(s) = result["rawEmail"].as_str() {
-                replacement = Some(s.to_owned());
-            }
+            let payload = Arc::make_mut(&mut payload);
+            payload.from.update(&result["from"], reply.strings.from);
+            payload.to.update(&result["to"], reply.strings.to);
+            payload
+                .raw_email
+                .update(&result["rawEmail"], reply.strings.raw_email);
         }
-        let bytes = replacement
-            .filter(|s| *s != original)
-            .map_or_else(|| raw.to_owned(), String::into_bytes);
+        let payload = Arc::unwrap_or_clone(payload);
+        let bytes =
+            if payload.raw_email.original_json.is_none() && payload.raw_email.text == original {
+                raw.to_vec()
+            } else {
+                payload.raw_email.text.into_bytes()
+            };
         Ok(Transform::Continue {
-            from,
-            to,
+            from: payload.from.text,
+            to: payload.to.text,
             raw: bytes,
         })
     }
@@ -499,7 +515,7 @@ impl Snapshot {
         let result = self
             .invoke(entry, "deliver", request_id.to_owned(), payload)
             .await?;
-        Ok(with_identity(result, entry))
+        Ok(with_identity(result.value, entry))
     }
 }
 

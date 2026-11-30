@@ -1,4 +1,6 @@
 //! Translate the SMTP envelope and MIME message into the outbound Worker API.
+mod filename;
+
 use crate::{TransportError, fallback_sender, flag, optional, setting};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use chrono::{SecondsFormat, Utc};
@@ -35,7 +37,7 @@ pub struct Cloudflare {
 impl Cloudflare {
     /// Read the Worker configuration. Missing URL or secret are detected at delivery time.
     pub fn from_env(allow_redirects: bool) -> Result<Self, TransportError> {
-        let client = Client::builder()
+        let client = crate::http_client_builder()?
             .timeout(Duration::from_secs(15))
             .redirect(if allow_redirects {
                 Policy::limited(21)
@@ -147,7 +149,13 @@ impl Cloudflare {
                     from
                 })
             });
-        let mut data = json!({ "from": sender, "subject": msg.and_then(Message::subject).filter(|v| !v.is_empty()).unwrap_or("(no subject)") });
+        let subject = msg
+            .into_iter()
+            .flat_map(|m| m.header_values(HeaderName::Subject))
+            .filter_map(|v| v.as_text())
+            .find(|subject| !subject.is_empty())
+            .unwrap_or("(no subject)");
+        let mut data = json!({ "from": sender, "subject": subject });
         let mut remaining: IndexMap<String, &str> = to
             .iter()
             .filter(|s| !s.is_empty())
@@ -301,8 +309,9 @@ fn copy_headers(msg: &Message<'_>, out: &mut Map<String, Value>) {
 
 fn attachments(msg: &Message<'_>) -> Vec<Value> {
     msg.parts.iter().filter(|part| is_attachment(part)).map(|part| {
+        let filename = filename::attachment_name(msg, part);
         let mut kind = part.content_type().and_then(|t| t.subtype().map(|s| format!("{}/{s}", t.ctype()))).unwrap_or_else(|| "application/octet-stream".into());
-        if kind == "application/octet-stream" && let Some(filename) = part.attachment_name() {
+        if kind == "application/octet-stream" && let Some(filename) = filename.as_deref() {
             kind = mime_guess::from_path(filename).first_or_octet_stream().essence_str().to_owned();
         }
         // A text attachment is transferred as bytes; charset decoding is only for bodies.
@@ -315,7 +324,7 @@ fn attachments(msg: &Message<'_>) -> Vec<Value> {
             };
             STANDARD.encode(decoded.as_deref().unwrap_or(raw))
         } else { STANDARD.encode(part.contents()) };
-        let mut data = json!({"filename": part.attachment_name().unwrap_or("attachment.bin"), "type": kind,
+        let mut data = json!({"filename": filename.as_deref().unwrap_or("attachment.bin"), "type": kind,
             "content": encoded, "disposition": part.content_disposition().map(|d| d.ctype()).unwrap_or("attachment")});
         if let Some(cid) = part.content_id() { data["contentId"] = json!(cid); }
         data
