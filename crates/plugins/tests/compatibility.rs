@@ -432,6 +432,80 @@ async fn real_docker_container_enforces_the_v1_sandbox() {
 
 #[cfg(unix)]
 #[tokio::test]
+async fn concurrent_registry_readers_share_the_next_fresh_inspection() {
+    use std::os::unix::fs::PermissionsExt;
+    let temp = fixture();
+    let data = temp.path();
+    fs::write(data.join("plugins.lock.json"), "fixture").unwrap();
+    let node = data.join("node");
+    fs::write(
+        &node,
+        r#"#!/bin/sh
+cd "$INSPECTION_DIR" || exit 1
+cat >/dev/null
+echo started >> calls
+if [ ! -f release ]; then
+    touch waiting
+    while [ ! -f release ]; do sleep .02; done
+    echo '[{"id":"old","enabled":false}]'
+else
+    echo '[{"id":"new","enabled":false}]'
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&node, fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", data.display(), std::env::var("PATH").unwrap());
+    let host = host(
+        data,
+        &[("PATH", &path), ("INSPECTION_DIR", data.to_str().unwrap())],
+    );
+    let first = tokio::spawn({
+        let host = host.clone();
+        async move { host.readiness(None).await }
+    });
+    timeout(Duration::from_secs(5), async {
+        while !data.join("waiting").exists() {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut readers = Vec::new();
+    for _ in 0..8 {
+        let mut pending = Box::pin(host.readiness(None));
+        tokio::select! {
+            biased;
+            _ = &mut pending => panic!("reader finished before the active inspection"),
+            _ = std::future::ready(()) => {}
+        }
+        readers.push(pending);
+    }
+    fs::write(data.join("release"), "").unwrap();
+    assert_eq!(first.await.unwrap().plugins[0]["id"], "old");
+    for reader in readers {
+        assert_eq!(reader.await.plugins[0]["id"], "new");
+    }
+    assert_eq!(
+        fs::read_to_string(data.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        2
+    );
+    host.readiness(None).await;
+    assert_eq!(
+        fs::read_to_string(data.join("calls"))
+            .unwrap()
+            .lines()
+            .count(),
+        3
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test]
 async fn shutdown_reaps_the_active_registry_reader() {
     use nix::{errno::Errno, sys::signal::kill, unistd::Pid};
     use std::os::unix::fs::PermissionsExt;

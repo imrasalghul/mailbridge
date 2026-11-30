@@ -98,7 +98,11 @@ impl Paths {
         let plugin_dir = setting(
             existing,
             "MAILBRIDGE_PLUGIN_DIR",
-            &format!("{data}/plugins"),
+            &if system {
+                "/var/lib/mailbridge/plugins".into()
+            } else {
+                format!("{data}/plugins")
+            },
         )
         .to_owned();
         let lock = setting(

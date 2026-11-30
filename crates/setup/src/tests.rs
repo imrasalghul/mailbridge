@@ -39,6 +39,26 @@ impl<F: FnMut(&str) -> String> Read for Answers<F> {
 fn app() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
+
+#[cfg(unix)]
+#[test]
+fn changing_system_data_dir_keeps_the_packaged_plugin_directory() {
+    let cwd = Path::new("/etc/mailbridge");
+    let mut existing = Env::from([("DATA_DIR".into(), "/srv/mailbridge/data".into())]);
+    let paths = Paths::new(cwd, true, &existing);
+    assert_eq!(paths.queue, Path::new("/srv/mailbridge/data/queue"));
+    assert_eq!(paths.plugin_dir, Path::new("/var/lib/mailbridge/plugins"));
+    assert_eq!(
+        paths.runtime["MAILBRIDGE_PLUGIN_DIR"],
+        "/var/lib/mailbridge/plugins"
+    );
+
+    existing.insert("MAILBRIDGE_PLUGIN_DIR".into(), "/srv/plugins".into());
+    assert_eq!(
+        Paths::new(cwd, true, &existing).plugin_dir,
+        Path::new("/srv/plugins")
+    );
+}
 fn answers(cwd: &Path, mut reply: impl FnMut(&str) -> Option<String>) -> Result<String> {
     let transcript = Rc::new(RefCell::new(String::new()));
     let mut output = Output(transcript.clone());
