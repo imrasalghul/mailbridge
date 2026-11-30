@@ -42,7 +42,7 @@ test('native npm install, upgrade and rollback retain the v1 registry contract',
     fs.writeFileSync(path.join(dir, 'mailbridge-plugin.json'), JSON.stringify(manifest));
     fs.writeFileSync(path.join(dir, 'package.json'), JSON.stringify({ name, version }));
     fs.writeFileSync(path.join(dir, 'index.cjs'), 'const fs=require("node:fs");const q=JSON.parse(fs.readFileSync(0));console.log(JSON.stringify({apiVersion:1,requestId:q.requestId,ok:true,result:{}}));');
-    await execute('tar', ['czf', material(version + '.tgz'), '-C', root, 'package']);
+    await execute('tar', ['czf', version + '.tgz', 'package'], { cwd: root });
     archive.set(version, fs.readFileSync(material(version + '.tgz')));
   }
   const metadata = {};
