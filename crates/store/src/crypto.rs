@@ -120,7 +120,10 @@ impl Crypto {
         let plaintext = key
             .open_in_place_separate_tag(nonce, aead::Aad::empty(), tag, &mut bytes[28..], 0..)
             .map_err(|_| Error::Invalid(format!("Queue item {id} failed authentication")))?;
-        Ok(serde_json::from_slice(plaintext)?)
+        // Node's JSON.stringify can preserve unpaired UTF-16 surrogates in
+        // queued text. Convert them to the same UTF-8 bytes as Buffer.from.
+        let text = String::from_utf8_lossy(plaintext);
+        Ok(crate::parse_js_json(&text)?.0)
     }
 
     pub(crate) fn sign(&self, bytes: &[u8]) -> String {

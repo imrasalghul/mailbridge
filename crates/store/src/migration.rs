@@ -31,12 +31,12 @@ impl Store {
         self.migrate_plaintext(&mut audit, "audit-db")?;
         if !legacy_path.as_os_str().is_empty() && legacy_path.try_exists()? {
             let canonical_legacy = fs::canonicalize(legacy_path)?;
-            if canonical_legacy != canonical_audit && canonical_legacy != canonical_secrets {
+            if canonical_legacy != canonical_audit {
                 let mut legacy = connect(legacy_path)?;
                 if self.migrate_plaintext(&mut legacy, "legacy-db")? {
                     let other_tables:i64=legacy.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%'",[],|r|r.get(0))?;
                     drop(legacy);
-                    if other_tables == 0 {
+                    if canonical_legacy != canonical_secrets && other_tables == 0 {
                         fs::remove_file(legacy_path)?;
                     }
                 }

@@ -34,16 +34,17 @@ fn strict(env: &HashMap<String, String>) -> Result<bool> {
     }
 }
 
-fn resolve_paths(system: bool) -> Result<(PathBuf, PathBuf)> {
-    let cwd = env::current_dir()?;
+fn resolve_paths(
+    system: bool,
+    app_dir: &Path,
+    cwd: &Path,
+    mut settings: HashMap<String, String>,
+) -> Result<(PathBuf, PathBuf)> {
     let file = if system {
         PathBuf::from("/etc/mailbridge/mailbridge.env")
     } else {
         cwd.join(".env")
     };
-    let mut settings: HashMap<String, String> = env::vars_os()
-        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
-        .collect();
     let strict_before = strict(&settings)?;
     if let Some(text) = mailbridge_env::read_optional(&file, !strict_before)? {
         for (key, value) in mailbridge_env::parse_env(&text) {
@@ -53,14 +54,6 @@ fn resolve_paths(system: bool) -> Result<(PathBuf, PathBuf)> {
             mailbridge_env::read_optional(&file, false)?;
         }
     }
-    let app_dir = env::current_exe()
-        .ok()
-        .and_then(|exe| {
-            exe.ancestors()
-                .find(|d| d.join("scripts/plugins.js").is_file())
-                .map(Path::to_path_buf)
-        })
-        .unwrap_or(cwd);
     let data = settings
         .get("DATA_DIR")
         .filter(|s| !s.is_empty())
@@ -110,9 +103,12 @@ fn parse(args: &[String]) -> Result<(Command<'_>, bool)> {
 
 /// List, unpark, or explicitly delete queue metadata without opening a master key,
 /// reading ciphertext, or exposing per-message secrets.
-pub fn run_queue_cli(args: &[String]) -> Result<()> {
+pub fn run_queue_cli(args: &[String], app_dir: &Path) -> Result<()> {
     let (command, system) = parse(args)?;
-    let (data, secrets) = resolve_paths(system)?;
+    let settings = env::vars_os()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect();
+    let (data, secrets) = resolve_paths(system, app_dir, &env::current_dir()?, settings)?;
     operate(command, &data, &secrets, &mut io::stdout().lock())
 }
 
@@ -176,4 +172,24 @@ fn operate(command: Command<'_>, data: &Path, secrets: &Path, out: &mut impl Wri
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_defaults_match_the_runtime_when_launched_from_another_directory() {
+        let caller = tempfile::tempdir().unwrap();
+        let app = caller.path().join("installed");
+        let paths = resolve_paths(false, &app, caller.path(), HashMap::new()).unwrap();
+        assert_eq!(paths, (app.join("data"), app.join("secrets/secrets.db")));
+
+        std::fs::write(caller.path().join(".env"), "DATA_DIR=operator-data\n").unwrap();
+        let paths = resolve_paths(false, &app, caller.path(), HashMap::new()).unwrap();
+        assert_eq!(
+            paths,
+            ("operator-data".into(), app.join("secrets/secrets.db"))
+        );
+    }
 }

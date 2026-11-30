@@ -180,6 +180,24 @@ async fn status(state: &Bridge, headers: &HeaderMap) -> Response {
     };
     send(code, http::JSON, mailbridge_store::js_stringify(&value))
 }
+
+fn plaintext_mail(body: &Value) -> Option<Mail> {
+    let mut mail = Mail::parse(body, false)?;
+    // v1.4.5 webhook intake passes an empty string to plugins when a
+    // plaintext handoff omits sender metadata. Encrypted mail uses null.
+    let ip = mail.source_ip.as_deref().unwrap_or_default();
+    let ip = if ip
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case("::ffff:"))
+    {
+        &ip[7..]
+    } else {
+        ip
+    };
+    mail.source_ip = Some(ip.trim().to_owned());
+    Some(mail)
+}
+
 async fn webhook(
     state: Arc<Bridge>,
     headers: &HeaderMap,
@@ -198,22 +216,10 @@ async fn webhook(
     let mail = if encrypted {
         None
     } else {
-        match Mail::parse(&body, false) {
-            Some(mut m) => {
-                m.source_ip = m.source_ip.map(|ip| {
-                    if ip
-                        .get(..7)
-                        .is_some_and(|p| p.eq_ignore_ascii_case("::ffff:"))
-                    {
-                        ip[7..].trim().to_owned()
-                    } else {
-                        ip.trim().to_owned()
-                    }
-                });
-                Some(m)
-            }
-            None => return text(Reply::new(400, "Missing payload")),
-        }
+        let Some(mail) = plaintext_mail(&body) else {
+            return text(Reply::new(400, "Missing payload"));
+        };
+        Some(mail)
     };
     if recovery && !receipts {
         return text(Reply::new(503, "Delivery receipts unavailable"));
@@ -410,4 +416,29 @@ pub async fn serve() -> Result<()> {
     }
     state.plugins.shutdown().await;
     Ok(result?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plugin_source_ip_matches_the_handoff_format() {
+        let mut body = json!({"from":"", "to":"dest@example.test", "raw":"body"});
+        assert_eq!(
+            plaintext_mail(&body).unwrap().source_ip.as_deref(),
+            Some("")
+        );
+        assert!(Mail::parse(&body, true).unwrap().source_ip.is_none());
+        body["sourceIp"] = json!("192.0.2.10");
+        body["senderIp"] = json!("::FFFF:192.0.2.20 ");
+        assert_eq!(
+            plaintext_mail(&body).unwrap().source_ip.as_deref(),
+            Some("192.0.2.20")
+        );
+        assert_eq!(
+            Mail::parse(&body, true).unwrap().source_ip.as_deref(),
+            Some("::FFFF:192.0.2.20 ")
+        );
+    }
 }

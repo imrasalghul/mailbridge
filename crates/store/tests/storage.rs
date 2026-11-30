@@ -69,12 +69,15 @@ fn two_way_node_1_4_5_compatibility() {
     let store = fixture.open(MASTER);
     store.init_receipts().unwrap();
     let (rows, _) = store.due(true, 1000).unwrap();
-    assert_eq!(rows.len(), 2);
+    assert_eq!(rows.len(), 3);
     for row in rows {
         let message = store.begin_retry(&row, 20, true).unwrap().unwrap();
         if row.id == "js-text" {
             assert!(message.is_text);
             assert_eq!(message.raw, b"text \xe2\x98\x83\r\n");
+        } else if row.id == "js-surrogate" {
+            assert!(message.is_text);
+            assert_eq!(message.raw, "text �\r\n".as_bytes());
         } else {
             assert!(!message.is_text);
             assert_eq!(message.raw, BYTES);
@@ -246,6 +249,26 @@ fn legacy_databases_are_migrated_and_restart_is_idempotent() {
         )
         .unwrap();
     assert_eq!(n, 0);
+}
+
+#[test]
+fn migration_in_the_configured_secrets_database_preserves_the_live_database() {
+    let fixture = Fixture::new();
+    let legacy = fixture.path().join("mail_queue.sqlite");
+    let db = Connection::open(&legacy).unwrap();
+    db.execute_batch("CREATE TABLE queue(id INTEGER PRIMARY KEY,sender TEXT,recipient TEXT,raw_content TEXT,created_at TEXT);
+        INSERT INTO queue VALUES(1,'s','r','legacy body','2020-04-01');").unwrap();
+    drop(db);
+    for _ in 0..2 {
+        let store = Store::open(&fixture.data(), &legacy, &legacy, MASTER, 1).unwrap();
+        let (rows, _) = store.due(false, 0).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "legacy-legacy-db-1");
+        let message = store.begin_retry(&rows[0], 20, false).unwrap().unwrap();
+        assert_eq!(message.raw, b"legacy body");
+        let db = Connection::open(&legacy).unwrap();
+        assert!(!db.table_exists(None, "queue").unwrap());
+    }
 }
 
 #[test]

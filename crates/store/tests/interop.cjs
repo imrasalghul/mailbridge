@@ -27,6 +27,7 @@ async function run() {
   if (action === 'create') {
     await store.addToQueue('A@Example.Test','B@Example.Test',bytes,'local_mail',{queueId:'js-binary',sourceIp:'::ffff:192.0.2.1'});
     await store.addToQueue('n@example.test','b@example.test','text ☃\r\n','arbitrary-plugin',{queueId:'js-text'});
+    await store.addToQueue('n@example.test','b@example.test','text \ud800\r\n','local_mail',{queueId:'js-surrogate'});
     await receipts.processOnce(identity,async()=>({statusCode:422,body:'Rejected'}));
   } else {
     const rows = await store.listQueueItems();

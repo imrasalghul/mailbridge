@@ -74,7 +74,7 @@ fn run() -> Result<()> {
             if args.iter().all(|arg| arg == "--system") {
                 args.push("list".into())
             }
-            mailbridge_store::run_queue_cli(&args)?;
+            mailbridge_store::run_queue_cli(&args, &config::app_dir())?;
             Ok(())
         }
         "setup" => mailbridge_setup::run_setup(&args, &config::app_dir()),
