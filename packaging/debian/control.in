@@ -13,4 +13,4 @@ Description: secure Cloudflare-to-private-SMTP mail gateway
  Routing, screens them, and delivers them to a private SMTP server. It can
  also provide a CIDR-restricted outbound SMTP relay using provider APIs.
  .
- This package bundles a private Node.js 22 runtime under /opt/mailbridge.
+ The Rust backend bundles a private Node.js 22 runtime under /opt/mailbridge.

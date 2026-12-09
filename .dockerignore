@@ -15,7 +15,14 @@ dist
 # Runtime state and credentials must never enter a build context or image layer.
 data/
 secrets/
-plugins/
+plugins/**
+!plugins/Cargo.toml
+!plugins/lib.rs
+!plugins/wire.rs
+!plugins/resend/mod.rs
+!plugins/sendgrid/mod.rs
+!plugins/aws/mod.rs
+!plugins/azure/mod.rs
 wrangler.toml
 .dev.vars*
 .wrangler/
@@ -27,3 +34,7 @@ wrangler.toml
 *.p12
 *.sqlite*
 *.db*
+/target/
+
+.agents/
+test-support/

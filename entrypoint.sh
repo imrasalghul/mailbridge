@@ -132,7 +132,7 @@ if [[ "${CLOUDFLARED_ENABLED:-false}" =~ ^([Tt][Rr][Uu][Ee]|1|[Yy][Ee][Ss])$ ]];
 fi
 
 log "Starting Mailbridge"
-node server.js &
+/app/mailbridge start &
 MAILBRIDGE_PID=$!
 
 REQUIRED_PIDS=("$MAILBRIDGE_PID")

@@ -1,0 +1,18 @@
+[package]
+name = "mailbridge-store"
+version = "1.4.5"
+edition = "2024"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+mailbridge-env = { path = "../env" }
+ring = "0.17"
+rusqlite = { version = "0.37", features = ["bundled"] }
+mailbridge-js-json = { path = "../js-json" }
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
+tempfile = "3"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }

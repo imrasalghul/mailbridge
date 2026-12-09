@@ -1,6 +1,6 @@
 # Mailbridge
 
-Mailbridge connects Cloudflare Email Routing to a private SMTP server. An Email Worker encrypts inbound mail, and the Node.js service decrypts and screens it before local delivery. The optional outbound relay sends trusted SMTP traffic through Cloudflare Email Service or a provider plugin.
+Mailbridge connects Cloudflare Email Routing to a private SMTP server. An Email Worker encrypts inbound mail, and the Rust backend decrypts and screens it before local delivery. The optional outbound relay sends trusted SMTP traffic through Cloudflare Email Service or a provider plugin.
 
 Use Docker Compose for a checkout or install the APT package on Debian or Ubuntu for a systemd service. The wiki covers deployment, configuration and troubleshooting. [Mailbridge Wiki](https://github.com/imrasalghul/mailbridge/wiki)
 
@@ -33,7 +33,7 @@ trusted CIDR-restricted SMTP client
 
 ## Quick Start
 
-For the Compose installation, you need Node.js 22.23.5 or newer, Docker with Compose, a private SMTP server and access to Cloudflare Email Routing, Workers, R2 and Queues. For a systemd installation, follow the [APT installation instructions](#debian-ubuntu-and-proxmox-mail-gateway).
+For the Compose installation, the host-side setup command requires Node.js 22.23.5 or newer, Rust 1.100 or newer with Cargo, CMake and a C/C++ toolchain. The deployment requires Docker with Compose, a private SMTP server and access to Cloudflare Email Routing, Workers, R2 and Queues. For a systemd installation, follow the [APT installation instructions](#debian-ubuntu-and-proxmox-mail-gateway).
 
 ```bash
 git clone https://github.com/imrasalghul/mailbridge.git
@@ -56,7 +56,7 @@ Use `docker logs -f mail-bridge` to follow startup and delivery. [Cloudflare set
 
 ## Upgrades and compatibility
 
-Fresh setup and `.env.example` select `MAILBRIDGE_BEHAVIOR_PROFILE=modern`. An existing installation without a profile setting stays on `legacy` after an upgrade or a setup rerun. Both profiles require the same Node.js version, authenticate webhook deliveries and encrypt stored mail. The legacy profile remains supported for at least the next three releases. Any later removal will be announced in advance.
+Fresh setup and `.env.example` select `MAILBRIDGE_BEHAVIOR_PROFILE=modern`. An existing installation without a profile setting stays on `legacy` after an upgrade or a setup rerun. Both profiles authenticate webhook deliveries and use the same queue, audit, and receipt formats as the 1.4.5 Node backend. When switching binaries, stop the old service and keep the data and secrets directories, queue master key, private key, environment, and plugin releases together. The legacy profile remains supported for at least the next three releases. Any later removal will be announced in advance.
 
 | Setting | Existing environment / `legacy` | Fresh setup / `modern` |
 | --- | --- | --- |
@@ -79,7 +79,29 @@ Base64 handoff preserves 8-bit mail across transport. Later changes to signed he
 
 ## Managing plugins
 
-Cloudflare Email Service is built in. Setup offers SendGrid, Resend, Mailgun and community providers through separately published plugins. Install a trusted provider package and select its manifest ID in `RELAY_UPSTREAM_PROVIDER`. Inbound scanners handle reputation or classification. Middleware can change the envelope, replace the message or reject it before local delivery. Setup accepts exact npm package versions, prompts for their settings and checks the selected configuration before enabling them.
+The Rust plugin host speaks the existing API v1 JSON-lines protocol. Existing JavaScript plugins run under Node in a child process or in the configured Docker sandbox. The compatibility hook uses the existing npm registry, package integrity checks, and scoped settings. Packaged installations include Node and npm.
+
+### Bundled outbound providers
+
+The Rust backend ships four provider plugins in its executable. Run `mailbridge plugins bundled` to list them. Select one in guided setup or set `RELAY_UPSTREAM_PROVIDER` to its full ID and configure the listed environment variables. Enable the trusted SMTP relay with `SMTP_RELAY_ENABLED=true` and restart the service.
+
+| Target | Service | Required environment settings |
+| --- | --- | --- |
+| `bundled:resend` | Resend | `MAILBRIDGE_PLUGIN_RESEND_API_KEY` |
+| `bundled:sendgrid` | Twilio SendGrid | `MAILBRIDGE_PLUGIN_SENDGRID_API_KEY` |
+| `bundled:aws` | Amazon SES v2 | `MAILBRIDGE_PLUGIN_AWS_REGION`, `MAILBRIDGE_PLUGIN_AWS_ACCESS_KEY_ID`, `MAILBRIDGE_PLUGIN_AWS_SECRET_ACCESS_KEY` |
+| `bundled:azure` | Azure Communication Services Email | `MAILBRIDGE_PLUGIN_AZURE_ENDPOINT`, `MAILBRIDGE_PLUGIN_AZURE_ACCESS_KEY` |
+
+For temporary AWS credentials, also set `MAILBRIDGE_PLUGIN_AWS_SESSION_TOKEN`. Azure takes the resource origin (for example `https://your-resource.communication.azure.com`) and the base64 access key. Use a sender authorized in the selected provider account. Run `mailbridge plugins test bundled:resend` as the service user to check local configuration and child execution. A successful mail submission records provider acceptance. Azure returns the operation ID for tracking the send.
+
+Each submission uses the current SMTP envelope. For Resend, a message with multiple blind recipients and no visible recipient enters the encrypted per-recipient queue before submission. This keeps the other blind addresses private. SendGrid can handle that case in one API request using separate personalizations. AWS sends raw MIME and strips blind-recipient headers. The other adapters translate MIME bodies, reply addresses and attachments into their provider’s JSON format.
+
+Bundled plugins use the existing API v1 process limits and Docker isolation settings. In Docker sandbox mode on Linux, the runner can mount the installed executable read-only in the pinned runner image. For a remote Docker daemon or a non-Linux host, set `MAILBRIDGE_NATIVE_PLUGIN_DOCKER_IMAGE` to a pre-pulled, digest-pinned Linux Mailbridge image containing this version of `/app/mailbridge`. Configure `MAILBRIDGE_PLUGIN_DOCKER_NETWORK` with provider egress for delivery.
+
+### Installed JavaScript plugins
+
+Bare plugin IDs such as `resend` and `sendgrid` select installed npm provider plugins. Existing packages, registry entries and queue rows keep their meaning. Cloudflare Email Service remains available as `cloudflare`. Setup also supports Mailgun and other community packages. Inbound scanners handle reputation or classification, and middleware can change or reject a message before local delivery.
+
 
 From a checkout, run these commands on the host that owns the plugin files. The standard Compose service mounts the plugin tree read-only. The CLI maps its `/app/data` paths back to the checkout's `data` directory. Substitute the published package name and manifest ID.
 
@@ -204,6 +226,10 @@ The Worker uses each R2 object's stable delivery ID for every attempt. With `MAI
 
 For inbound mail, temporary SMTP failures enter the encrypted local queue. Permanent SMTP rejections return HTTP 422. The Worker treats HTTP 400, 406, 413 and 422 as rejections and retries authentication, timeout, throttling and server failures. Because Cloudflare has already accepted the message, monitor failed deliveries on the bridge.
 
+When delivery receipts are enabled, the Rust backend records a tracked inbound handoff in the same transaction that queues the message. If a restart interrupts the HTTP receipt write, a replay can recover the original HTTP 202 even after the queue entry has been processed. Before rolling back to Node after such a failure, let Rust process the pending replay. Node 1.4.5 recognizes the completed receipt and cannot recover the intermediate queue record itself.
+
+When an outbound provider fails temporarily, the Rust relay queues every recipient from that SMTP submission in one transaction. If the queue write fails, the client gets SMTP 450 and can retry the whole submission. Rust daemons sharing the local queue take turns draining it. On a graceful shutdown, the active daemon finishes its current delivery and saves the outcome before handing over. Stop the 1.4.5 Node service before starting Rust on the same queue, because Node does not acquire the drain lock. A provider that accepts mail before its connection breaks can still receive a repeated submission.
+
 With `MAILBRIDGE_KEEP_FAILED=true`, the modern default, two places can hold mail for recovery.
 
 - **R2** holds rejected inbound mail under `failed/`, still encrypted. Inspect the `failedStatus` and `failedAt` metadata, then replay the message after correcting the cause. A second rejection leaves the object under `failed/`. With this setting disabled, the Worker deletes rejected mail.
@@ -272,11 +298,14 @@ Acknowledge the old dead-letter entry after the Worker returns HTTP 202, which c
 ## Repository Layout
 
 ```text
-server.js          Main Node.js backend
+src/               Rust HTTP service, inbound pipeline and delivery orchestration
+crates/            Transport, store, plugin host, setup and shared components
+server.js          Node-compatible launcher for the Rust binary
 worker.js          Cloudflare Worker entrypoint
-lib/               Crypto, queue, filtering, transport, and provider modules
-test/              Node test suite
-scripts/setup.js   Interactive configuration generator
+lib/               JavaScript plugin compatibility code and 1.4.5 reference modules
+test/              Node and native process-level compatibility tests
+test-support/      Frozen 1.4.5 server entrypoint for differential tests
+scripts/native.cjs Source and packaged npm command launcher
 Dockerfile         Production image
 docker-compose.yml Local/runtime deployment
 entrypoint.sh       Container startup and process supervision
@@ -284,7 +313,9 @@ entrypoint.sh       Container startup and process supervision
 
 ## Development
 
-Contributors can run the test suite and validate the example Worker configuration from a checkout.
+From a checkout, install Rust 1.100 or newer, a C/C++ compiler, CMake, and Node.js 22.23.5 or newer. The npm commands build the native binary with the committed Cargo lockfile. The Docker and Debian packages carry a prebuilt binary.
+
+`npm test` runs the Rust workspace tests, compares the native server against the 1.4.5 fixtures, and runs the Node test suite. Set `MAILBRIDGE_TEST_DOCKER=true` with the runner image already pulled to exercise real plugin isolation.
 
 ```bash
 npm ci

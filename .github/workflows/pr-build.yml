@@ -1,6 +1,8 @@
 name: PR Build
 
 on:
+  push:
+    branches: [feat/rust-rewrite]
   pull_request:
   workflow_dispatch:
 
@@ -32,8 +34,35 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run tests
-        run: npm test
+      - name: Install Rust toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+
+      - name: Run native and compatibility tests
+        env:
+          RUSTUP_TOOLCHAIN: 1.100.1
+          AWS_LC_SYS_PREBUILT_NASM: "1"
+        shell: bash
+        run: |
+          if ! npm test 2>&1 | tee test-output.log; then
+            node <<'JS'
+          const fs = require('node:fs');
+          const lines = fs.readFileSync('test-output.log', 'utf8').split(/\r?\n/);
+          function annotate(title, text) {
+            const escaped = text.slice(0, 6000).replaceAll('%', '%25').replaceAll('\r', '%0D').replaceAll('\n', '%0A');
+            console.log('::error title=' + title + '::' + escaped);
+          }
+          const rust = [];
+          const node = [];
+          for (const [index, line] of lines.entries()) {
+            if (/panicked at|^error\[/.test(line)) rust.push(...lines.slice(index, index + 7));
+            if (/^not ok|^✖/.test(line)) node.push(...lines.slice(index, index + 24));
+          }
+          if (rust.length) annotate('Rust test failure', rust.join('\n'));
+          if (node.length) annotate('Node compatibility test failure', node.join('\n'));
+          if (!rust.length && !node.length) annotate('Backend test failure', lines.slice(-20).join('\n'));
+          JS
+            exit 1
+          fi
 
       - name: Build Docker image
         if: runner.os == 'Linux'
@@ -46,6 +75,9 @@ jobs:
         run: |
           node -e "require('node:child_process').execFileSync('docker', ['pull', require('./lib/plugin-process').DEFAULT_DOCKER_IMAGE], { stdio: 'inherit' })"
           node --test test/plugin-process.test.js
+          cargo +1.100.1 test --locked -p mailbridge-plugins --test compatibility real_docker_container_enforces_the_v1_sandbox
+          MAILBRIDGE_PLUGIN_SANDBOX=docker MAILBRIDGE_PLUGIN_RESEND_API_KEY=fixture \
+            ./target/debug/mailbridge plugins test bundled:resend
 
       - name: Validate Worker bundle
         if: runner.os == 'Linux'

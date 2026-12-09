@@ -1,0 +1,26 @@
+[package]
+name = "mailbridge-plugins"
+version = "1.4.5"
+edition = "2024"
+publish = false
+license = "GPL-3.0-only"
+
+[dependencies]
+anyhow = "1"
+mailbridge-js-json = { path = "../js-json" }
+mailbridge-env = { path = "../env" }
+mailbridge-providers = { path = "../../plugins" }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+serde = { version = "1", features = ["derive", "rc"] }
+serde_bytes = "0.11"
+serde_json = { version = "1", features = ["raw_value"] }
+thiserror = "2"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "process", "rt", "sync", "time"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+nix = { version = "0.30", features = ["signal", "process", "user"] }
+
+[dev-dependencies]
+tempfile = "3"

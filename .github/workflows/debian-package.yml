@@ -1,11 +1,17 @@
 name: Build Debian and Ubuntu packages
 
 on:
+  push:
+    branches: [feat/rust-rewrite]
   workflow_call:
   workflow_dispatch:
   pull_request:
     paths:
       - "package*.json"
+      - "Cargo.*"
+      - "crates/**"
+      - "plugins/**"
+      - "src/**"
       - "packaging/**"
       - ".github/workflows/debian-package.yml"
       - ".github/workflows/deploy-apt-repo.yml"
@@ -45,8 +51,16 @@ jobs:
           test "$VERSION_CODENAME" = "$EXPECTED_CODENAME"
           test "$(dpkg --print-architecture)" = amd64
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates curl dpkg-dev git g++ make python3 xz-utils
+          apt-get install -y --no-install-recommends ca-certificates curl dpkg-dev git g++ make python3 xz-utils cmake clang pkg-config
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install pinned Rust toolchain
+        run: |
+          curl --proto '=https' --tlsv1.2 -fsSL https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init -o /tmp/rustup-init
+          curl --proto '=https' --tlsv1.2 -fsSL https://static.rust-lang.org/rustup/dist/x86_64-unknown-linux-gnu/rustup-init.sha256 -o /tmp/rustup-init.sha256
+          (cd /tmp && sha256sum -c rustup-init.sha256)
+          chmod +x /tmp/rustup-init
+          /tmp/rustup-init -y --no-modify-path --default-toolchain 1.100.1 --profile minimal
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - name: Build package
         run: packaging/debian/build-deb.sh
       - name: Install package and test bundled SQLite as the service user

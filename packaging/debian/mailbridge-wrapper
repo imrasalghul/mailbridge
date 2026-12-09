@@ -10,16 +10,16 @@ Usage: mailbridge [run] COMMAND [arguments]
   queue retry ID|--all       Requeue one parked message or all parked messages
   queue delete ID --yes      Delete a queue item
   plugins [list]             List installed plugins
+  plugins bundled            List bundled Rust outbound providers
   plugins install|upgrade PACKAGE@VERSION
   plugins enable|disable|test|rollback|remove ID
   help                       Show this help
 HELP
 }
 
-node=/opt/mailbridge/node/bin/node
-app=/opt/mailbridge/app
+binary=/opt/mailbridge/app/mailbridge
 
-if [ "$#" -eq 0 ]; then exec "$node" "$app/server.js"; fi
+if [ "$#" -eq 0 ]; then exec "$binary" start; fi
 if [ "$1" = run ]; then
   shift
   if [ "$#" -eq 0 ]; then usage >&2; exit 2; fi
@@ -30,15 +30,15 @@ if [ "${1:-}" = -- ]; then shift; fi
 case "${1:-}" in -h|--help) usage; exit 0 ;; esac
 case "$command" in
   help|-h|--help) usage ;;
-  start) exec "$node" "$app/server.js" "$@" ;;
+  start) exec "$binary" start "$@" ;;
   setup)
     if [ "$#" -gt 0 ] && ! { [ "$#" -eq 1 ] && [ "$1" = --system ]; }; then usage >&2; exit 2; fi
     exec /usr/sbin/mailbridge-setup ;;
   queue|plugins)
     if [ "$#" -eq 0 ]; then set -- list; fi
     if [ "$command" = queue ] && [ "$(id -u)" = 0 ]; then
-      exec /usr/sbin/runuser -u mailbridge -- "$node" "$app/scripts/queue.js" --system "$@"
+      exec /usr/sbin/runuser -u mailbridge -- "$binary" queue --system "$@"
     fi
-    exec "$node" "$app/scripts/$command.js" --system "$@" ;;
+    exec "$binary" "$command" --system "$@" ;;
   *) usage >&2; exit 2 ;;
 esac
