@@ -15,7 +15,7 @@ linkify = "0.10"
 scraper = { version = "0.24", default-features = false }
 idna = "1"
 gethostname = "1"
-hickory-resolver = { version = "0.25", default-features = false, features = ["tokio", "system-config"] }
+hickory-resolver = { version = "0.26", default-features = false, features = ["tokio", "system-config"] }
 web_atoms = "0.1"
 ipnet = "2"
 mime_guess = "2"
